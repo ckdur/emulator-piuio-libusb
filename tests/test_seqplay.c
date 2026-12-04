@@ -141,6 +141,25 @@ static void logic_tests(void) {
     check("sq o: offset", S.offset_ms == -25);
     seq_command(&S, "c", 0, out, sizeof(out));
     check("sq c: cleared, offset kept", S.n == 0 && !S.anchored && S.offset_ms == -25);
+
+    // The PIUIO bytes every PIUIO game reads, the MK3 / MK5 ports (src/platform/piuio_decode.h: byte 0 P1 and
+    // byte 2 P2, bits 0..4 UL UR C DL DR, active low) and the older / newer games alike: each of the ten
+    // panels lands on its own bit of byte 0 or 2 and nothing reaches TEST / COIN / SERVICE (bytes 1, 3)
+    static const int panels[10] = {0, 1, 2, 3, 4, 16, 17, 18, 19, 20};
+    int ok = 1;
+    for(int i = 0; i < 10; i++) {
+        seq_clear(&S);
+        seq_add(&S, 0, panels[i], 1);
+        seq_anchor(&S, 0);
+        uint32_t w = seq_step(&S, 10);
+        uint8_t b[4] = {(uint8_t)w, (uint8_t)(w >> 8), (uint8_t)(w >> 16), (uint8_t)(w >> 24)};
+        int byte = panels[i] / 8, bit = panels[i] % 8;
+        for(int k = 0; k < 4; k++) {
+            uint8_t want = k == byte ? (uint8_t)~(1u << bit) : 0xFF;
+            if(b[k] != want) ok = 0;
+        }
+    }
+    check("each of the ten panels is one bit of PIUIO byte 0 (P1) or 2 (P2), active low", ok);
 }
 
 // -- end to end through the twitch port --------------------------------------------
