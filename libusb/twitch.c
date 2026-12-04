@@ -4,6 +4,7 @@
 #include "piuio_emu.h"
 #include "twitch.h"
 #include "autoplay.h"
+#include "seqplay.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -166,7 +167,15 @@ void KeyHandler_Twitch_Exit(void) {
 /* Nothing pressed by the network client any more (it quit or vanished), and
  * no autoplay: the client that turned it on (the profile web's live pages,
  * IMPER-85) is the only one that may keep it on. */
+static struct seqplay seqp;          /* `sq`: the 3D autoplay's press sequence (seqplay.h) */
+static long long mono_ms(void) {
+  struct timespec tv;
+  clock_gettime(CLOCK_MONOTONIC, &tv);
+  return (long long)tv.tv_sec * 1000 + tv.tv_nsec / 1000000;
+}
+
 static void TwitchReleaseAll(void) {
+  seq_clear(&seqp);
   bytes_g[0] = bytes_g[1] = bytes_g[2] = bytes_g[3] = 0xFF;
   bytes_gb[0] = bytes_gb[1] = 0xFF;
   bytes_gf[0] = bytes_gf[1] = 0xFF;
@@ -369,6 +378,14 @@ int HandleBuffer(int deploy_full) {
           break;
         }
 
+        /* `sq ...`: a press sequence replayed on the shim's own clock (seqplay.h) */
+        if(strcmp(fs, "sq") == 0) {
+          char reply[160];
+          seq_command(&seqp, f2 < f ? f2 + 1 : "", mono_ms(), reply, sizeof(reply));
+          if(reply[0]) twitch_send(reply);
+          break;
+        }
+
         if(strcmp(fs, "req")  == 0) {
           char* conv = f2+1;
           int k;
@@ -477,6 +494,11 @@ void KeyHandler_Twitch_Poll(void) {
   bytes_tf[0] = bytes_gf[0];
   bytes_tf[1] = bytes_gf[1];
   memcpy(bytes_ts, bytes_gs, sizeof(bytes_ts));
+  {
+    uint32_t sw = seq_step(&seqp, mono_ms());
+    if(sw != 0xFFFFFFFFu)
+      for(int k = 0; k < 4; k++) bytes_t[k] &= (unsigned char)(sw >> (8 * k));
+  }
   unsigned long time = GetCurrentTime();
   
   handle_socket();

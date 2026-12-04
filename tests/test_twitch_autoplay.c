@@ -3,7 +3,7 @@
 // `req 9` on, `req 10` off, `req 12` -> "a <available> <on>", and autoplay
 // goes off when the client quits (`Q`) or the connection drops.
 //
-//   gcc -std=gnu17 -Wall -I libusb -o /tmp/test_twitch_autoplay tests/test_twitch_autoplay.c libusb/twitch.c -lm
+//   gcc -std=gnu17 -Wall -I libusb -o /tmp/test_twitch_autoplay tests/test_twitch_autoplay.c libusb/twitch.c libusb/seqplay.c -lm
 //   /tmp/test_twitch_autoplay
 
 #include <stdio.h>
