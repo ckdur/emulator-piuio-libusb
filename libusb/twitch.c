@@ -5,6 +5,7 @@
 #include "twitch.h"
 #include "autoplay.h"
 #include "seqplay.h"
+#include "stepclock.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -168,6 +169,7 @@ void KeyHandler_Twitch_Exit(void) {
  * no autoplay: the client that turned it on (the profile web's live pages,
  * IMPER-85) is the only one that may keep it on. */
 static struct seqplay seqp;          /* `sq`: the 3D autoplay's press sequence (seqplay.h) */
+static struct stepclock stepc;       /* `sq s`: ... anchored in the game's own step clock (stepclock.h) */
 static long long mono_ms(void) {
   struct timespec tv;
   clock_gettime(CLOCK_MONOTONIC, &tv);
@@ -176,6 +178,7 @@ static long long mono_ms(void) {
 
 static void TwitchReleaseAll(void) {
   seq_clear(&seqp);
+  sc_disarm(&stepc);
   bytes_g[0] = bytes_g[1] = bytes_g[2] = bytes_g[3] = 0xFF;
   bytes_gb[0] = bytes_gb[1] = 0xFF;
   bytes_gf[0] = bytes_gf[1] = 0xFF;
@@ -380,8 +383,19 @@ int HandleBuffer(int deploy_full) {
 
         /* `sq ...`: a press sequence replayed on the shim's own clock (seqplay.h) */
         if(strcmp(fs, "sq") == 0) {
-          char reply[160];
-          seq_command(&seqp, f2 < f ? f2 + 1 : "", mono_ms(), reply, sizeof(reply));
+          char reply[240];
+          const char* a = f2 < f ? f2 + 1 : "";
+          while(*a == ' ') a++;
+          if(a[0] == 's') { sc_command(&stepc, a + 1); break; }
+          seq_command(&seqp, a, mono_ms(), reply, sizeof(reply));
+          if(a[0] == 'c') sc_disarm(&stepc);
+          else if(a[0] == 'e' && seqp.n > 0) sc_arm(&stepc);
+          if(a[0] == '?' && reply[0]) {          /* + the step clock's state */
+            size_t l = strlen(reply);
+            if(l && reply[l - 1] == '\n') reply[--l] = 0;
+            sc_status(&stepc, reply + l, (int)(sizeof(reply) - l - 1));
+            strcat(reply, "\n");
+          }
           if(reply[0]) twitch_send(reply);
           break;
         }
@@ -495,7 +509,22 @@ void KeyHandler_Twitch_Poll(void) {
   bytes_tf[1] = bytes_gf[1];
   memcpy(bytes_ts, bytes_gs, sizeof(bytes_ts));
   {
-    uint32_t sw = seq_step(&seqp, mono_ms());
+    /* the sequence: on the game's own step clock once it has locked onto this stage, else on the anchor */
+    long long now = mono_ms();
+    int64_t song = 0, host = seqp.anchored ? now - seqp.anchor_ms : SC_HOST_NONE;
+    uint32_t sw;
+    switch(sc_poll(&stepc, now, seqp.n > 0, host, &song)) {
+    case SC_SONG: sw = seq_step_song(&seqp, song, SEQ_SRC_STEP); break;
+    case SC_END: {                         /* the stage is over: its sequence goes */
+      int32_t keep = seqp.offset_ms;
+      seq_clear(&seqp);
+      seqp.offset_ms = keep;
+      sw = 0xFFFFFFFFu;
+      break;
+    }
+    default: sw = seq_step(&seqp, now); break;
+    }
+    if(seqp.n == 0) sc_disarm(&stepc);
     if(sw != 0xFFFFFFFFu)
       for(int k = 0; k < 4; k++) bytes_t[k] &= (unsigned char)(sw >> (8 * k));
   }

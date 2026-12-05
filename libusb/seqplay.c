@@ -13,6 +13,7 @@ void seq_clear(struct seqplay* s) {
   s->idx = 0;
   s->catchup = 0;
   s->held = 0;
+  s->src = SEQ_SRC_NONE;
   /* the offset is the client's calibration: it stays */
 }
 
@@ -43,9 +44,11 @@ void seq_anchor(struct seqplay* s, int64_t anchor_ms) {
   seq_sort(s);
   s->anchored = 1;
   s->anchor_ms = anchor_ms;
+  if(s->src == SEQ_SRC_STEP) return;  /* the game's own clock plays it: the anchor is only the fallback */
   s->idx = 0;
   s->held = 0;
   s->catchup = 1;
+  if(s->src == SEQ_SRC_HOST) s->src = SEQ_SRC_NONE;   /* (a moved anchor: catch up again) */
 }
 
 void seq_offset(struct seqplay* s, int32_t offset_ms) {
@@ -54,10 +57,14 @@ void seq_offset(struct seqplay* s, int32_t offset_ms) {
   s->offset_ms = offset_ms;
 }
 
-uint32_t seq_step(struct seqplay* s, int64_t now_ms) {
-  if(!s->anchored || s->n == 0) return 0xFFFFFFFFu;
+uint32_t seq_step_song(struct seqplay* s, int64_t song_ms, int src) {
+  if(s->n == 0) return 0xFFFFFFFFu;
   if(!s->sorted) seq_sort(s);       /* events added after the anchor */
-  int64_t song = now_ms - s->anchor_ms - s->offset_ms;
+  if(src != s->src) {               /* a new time source: its past is applied silently */
+    s->src = src;
+    s->catchup = 1;
+  }
+  int64_t song = song_ms - s->offset_ms;
   if(s->catchup) {
     while(s->idx < s->n && s->ev[s->idx].t_ms <= song - SEQ_CATCHUP_MS) {
       const struct seq_ev* e = &s->ev[s->idx++];
@@ -81,6 +88,11 @@ uint32_t seq_step(struct seqplay* s, int64_t now_ms) {
     return 0xFFFFFFFFu;
   }
   return ~s->held;
+}
+
+uint32_t seq_step(struct seqplay* s, int64_t now_ms) {
+  if(!s->anchored || s->n == 0) return 0xFFFFFFFFu;
+  return seq_step_song(s, now_ms - s->anchor_ms, SEQ_SRC_HOST);
 }
 
 void seq_command(struct seqplay* s, const char* a, int64_t now_ms, char* out, int outlen) {

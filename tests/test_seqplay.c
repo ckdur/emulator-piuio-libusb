@@ -2,7 +2,7 @@
 // `sq` commands on the remote-control port (libusb/twitch.c): the 3D autoplay's
 // "follow live" mode (piu-3d-autoplay/docs/SPEC.md "Live follow").
 //
-//   gcc -std=gnu17 -Wall -I libusb -o /tmp/test_seqplay tests/test_seqplay.c libusb/seqplay.c libusb/twitch.c -lm
+//   gcc -std=gnu17 -Wall -I libusb -o /tmp/test_seqplay tests/test_seqplay.c libusb/seqplay.c libusb/stepclock.c libusb/twitch.c -lm -lpthread
 //   /tmp/test_seqplay
 
 #include <stdio.h>
@@ -18,6 +18,7 @@
 #include "twitch.h"
 #include "autoplay.h"
 #include "seqplay.h"
+#include "stepclock.h"
 
 // what piuio_emu.c / autoplay.c define in the real library
 unsigned char bytes_l[16];
@@ -162,6 +163,97 @@ static void logic_tests(void) {
     check("each of the ten panels is one bit of PIUIO byte 0 (P1) or 2 (P2), active low", ok);
 }
 
+// -- the anchor inside the game (stepclock.h) ---------------------------------------
+
+// a judge struct as the games have it (JUDGE.md: +8 P, +0xc I, +0x10 D, +0x14 Miss, +0x18 MaxJudge,
+// +0x1c regions 4, the step clock at +0x68), in this process's own .bss: the scan finds it
+static struct { float w[7]; int32_t regions; float rest[32]; } __attribute__((aligned(16))) fake_judge;
+static void fake_judge_init(float P) {
+    memset(&fake_judge, 0, sizeof(fake_judge));
+    fake_judge.w[2] = P; fake_judge.w[3] = 41.666668f; fake_judge.w[4] = 41.666668f;
+    fake_judge.w[6] = P + 3 * 41.666668f; fake_judge.w[5] = -(41.666668f + fake_judge.w[6]);
+    fake_judge.regions = 4;
+}
+static float* fake_clock(void) { return (float*)((uint8_t*)&fake_judge + 0x68); }
+
+static struct stepclock C;
+
+static void stepclock_tests(void) {
+    fake_judge_init(75.0f);
+    const uint8_t* fj = (const uint8_t*)&fake_judge;
+    check("sc_match: the judge struct", sc_match(fj));
+    uint8_t bad[0x20];
+    memcpy(bad, fj, 0x20); bad[0x1c] = 3;
+    check("sc_match: regions != 4 refused", !sc_match(bad));
+    memcpy(bad, fj, 0x20); { float d = 50; memcpy(bad + 0x10, &d, 4); }
+    check("sc_match: another Delay refused", !sc_match(bad));
+    // scan a buffer with the struct at +0x104
+    static uint8_t mem[4096];
+    memset(mem, 0, sizeof(mem));
+    memcpy(mem + 0x104, fj, sizeof(fake_judge));
+    uintptr_t out[4];
+    int n = sc_scan_buf(mem, sizeof(mem), 0x9000000, out, 0, 4);
+    check("sc_scan_buf: one struct at its address", n == 1 && out[0] == 0x9000104);
+    n = sc_scan_buf(mem, sizeof(mem), 0x9000000, out, n, 4);
+    check("sc_scan_buf: no duplicate", n == 1);
+    check("sc_scan_buf: a misaligned address is no struct", sc_scan_buf(mem, sizeof(mem), 0x9000002, out, 0, 4) == 0);
+    memset(mem, 0, sizeof(mem));       // (the port test's scan must find only fake_judge)
+    // the offset: the float that runs like time
+    float a[SC_SNAP] = {0}, b[SC_SNAP] = {0};
+    a[0x68 / 4] = 1000; b[0x68 / 4] = 1200;
+    a[0x50 / 4] = 5; b[0x50 / 4] = 205;          // another timer, lower offset
+    check("sc_detect: 0x68 preferred", sc_detect(a, b, 200, 0) == 0x68);
+    a[0x68 / 4] = b[0x68 / 4] = 0;
+    check("sc_detect: else the lowest that runs", sc_detect(a, b, 200, 0) == 0x50);
+    check("sc_detect: the hint first", sc_detect(a, b, 200, 0x50) == 0x50);
+    check("sc_detect: nothing runs", sc_detect(b, b, 200, 0) == 0);
+
+    // the lock (sc_feed): lead 120 ms
+    memset(&C, 0, sizeof(C));
+    sc_command(&C, " 120 0x68");
+    check("sq s: enabled, lead, offset hint", C.enabled && C.lead_ms == 120 && C.off_hint == 0x68 && C.off == 0x68);
+    int64_t song = 0;
+    check("not armed: nothing", sc_feed(&C, 1000, 1, 500, SC_HOST_NONE, &song) == SC_NONE);
+    sc_arm(&C);
+    check("armed, clock at 0 (stage held): nothing", sc_feed(&C, 2000, 1, 0, SC_HOST_NONE, &song) == SC_NONE && C.zero_seen);
+    check("first move: running, new stage: locked", sc_feed(&C, 3016, 1, 16, SC_HOST_NONE, &song) == SC_SONG && C.locked);
+    check("song = clock - lead", song == 16 - 120);
+    check("between frames: extrapolated", sc_feed(&C, 3026, 1, 16, SC_HOST_NONE, &song) == SC_SONG && song == 16 + 10 - 120);
+    check("extrapolation capped", sc_feed(&C, 3200, 1, 16, SC_HOST_NONE, &song) == SC_SONG && song == 16 + SC_EXTRAP_MS - 120);
+    check("+42 ms jump followed", sc_feed(&C, 3210, 1, 16 + 42 + 194, SC_HOST_NONE, &song) == SC_SONG && song == 252 - 120);
+    check("a host anchor far off does not move it", sc_feed(&C, 3220, 1, 260, 5000, &song) == SC_SONG && song == 260 - 120);
+    check("clock back at 0: the stage ended", sc_feed(&C, 9000, 1, 0, SC_HOST_NONE, &song) == SC_END && !C.locked);
+    check("after the end: not armed", sc_feed(&C, 9100, 1, 30, SC_HOST_NONE, &song) == SC_NONE);
+    // a stale clock that does not run is never locked
+    sc_disarm(&C); sc_arm(&C);
+    check("armed on a frozen clock: nothing", sc_feed(&C, 10000, 1, 900, SC_HOST_NONE, &song) == SC_NONE &&
+          sc_feed(&C, 10500, 1, 900, SC_HOST_NONE, &song) == SC_NONE);
+    // a clock already far into a song (the sequence came late): only with the server's anchor
+    sc_disarm(&C); sc_arm(&C);
+    sc_feed(&C, 20000, 1, 30000, SC_HOST_NONE, &song);
+    check("late, running, no anchor: no lock", sc_feed(&C, 20016, 1, 30016, SC_HOST_NONE, &song) == SC_NONE);
+    check("late, the anchor 3 s off: no lock", sc_feed(&C, 20032, 1, 30032, 30032 - 120 - 3000, &song) == SC_NONE);
+    check("late, the anchor agrees: locked", sc_feed(&C, 20048, 1, 30048, 30048 - 120 + 400, &song) == SC_SONG && song == 30048 - 120);
+    check("a jump back: another stage", sc_feed(&C, 20064, 1, 2000, SC_HOST_NONE, &song) == SC_END);
+    check("struct gone: no lock", (sc_arm(&C), sc_feed(&C, 30000, 0, 0, SC_HOST_NONE, &song)) == SC_NONE && !C.locked);
+    sc_command(&C, " -");
+    check("sq s -: off", !C.enabled);
+
+    // seq_step_song: the sequence on the step clock, a source change catches up silently
+    seq_clear(&S);
+    seq_add(&S, 100, C1, 1); seq_add(&S, 160, C1, 0);
+    seq_add(&S, 1000, UL1, 1); seq_add(&S, 1060, UL1, 0);
+    check("step source, before: nothing", seq_step_song(&S, 50, SEQ_SRC_STEP) == 0xFFFFFFFFu);
+    check("step source: pressed at 100", down(seq_step_song(&S, 100, SEQ_SRC_STEP), C1));
+    seq_anchor(&S, 0);                 // a server anchor afterwards: recorded, the playback stays
+    check("an anchor under the step clock keeps the index", S.idx == 1 && S.anchored);
+    check("step source: released at 160", !down(seq_step_song(&S, 170, SEQ_SRC_STEP), C1));
+    seq_offset(&S, 40);
+    check("offset on the step clock: + = later", !down(seq_step_song(&S, 1020, SEQ_SRC_STEP), UL1) &&
+          down(seq_step_song(&S, 1040, SEQ_SRC_STEP), UL1));
+    seq_offset(&S, 0);
+}
+
 // -- end to end through the twitch port --------------------------------------------
 
 static void polls(int n) {
@@ -241,6 +333,37 @@ static void port_tests(void) {
     polls(3);
     check("d and sq together: UL1 (d) and C2 (sq)", (bytes_t[0] & 1) == 0 && (bytes_t[2] & (1 << (C2 - 16))) == 0);
 
+    // the anchor inside the game: `sq s` finds the fake judge struct in this process's memory and presses
+    // by its clock; the server's anchor is far off (2 s) and must not matter
+    fake_judge_init(75.0f);
+    *fake_clock() = 0;
+    snprintf(line, sizeof(line), "d FFFFFFFF\nsq c\nsq s 120 0x68\nsq e 500,%d,1 560,%d,0 900,%d,1 960,%d,0\nsq a %lld\n",
+             DR1, DR1, C1, C1, now_ms() + 2000);
+    ask(s, line);
+    for(int i = 0; i < 100 && !strstr(st = ask(s, "sq ?\n"), " sc 1 0 0x68 1 "); i++) polls(5);   // the scan thread
+    check("sq ?: the struct found, clock +0x68", strstr(st, " sc 1 0 0x68 1 ") != NULL);
+    long long g0 = now_ms();           // the stage starts: the clock runs from 0 (by frames of 16 ms)
+    int pressed_at = -1, released_at = -1, c1_at = -1;
+    while(now_ms() < g0 + 1100) {
+        float clk = (float)((now_ms() - g0) / 16 * 16);
+        *fake_clock() = clk;
+        polls(1);
+        if(pressed_at < 0 && (bytes_t[0] & (1 << DR1)) == 0) pressed_at = (int)clk;
+        if(pressed_at >= 0 && released_at < 0 && (bytes_t[0] & (1 << DR1)) != 0) released_at = (int)clk;
+        if(c1_at < 0 && (bytes_t[0] & (1 << C1)) == 0) c1_at = (int)clk;
+    }
+    printf("     step clock: DR down at %d, up at %d, C at %d (want 620, 680, 1020 - frame)\n", pressed_at, released_at, c1_at);
+    check("DR pressed when the step clock reached 500 + 120", pressed_at >= 620 - 16 && pressed_at <= 620);
+    check("DR released at 560 + 120", released_at >= 680 - 16 && released_at <= 680);
+    check("C pressed at 900 + 120", c1_at >= 1020 - 16 && c1_at <= 1020);
+    st = ask(s, "sq ?\n");
+    check("sq ?: locked", strstr(st, " sc 1 1 0x68 1 ") != NULL);
+    *fake_clock() = 0;                 // the stage ends (C1's release at 960 + 120 is still ahead): the sequence is dropped
+    polls(5);
+    st = ask(s, "sq ?\n");
+    check("stage over (clock 0): the sequence dropped", strncmp(st, "sq 0 0 ", 7) == 0);
+    fake_judge.regions = 0;            // (no struct for the rest)
+
     close(s);                          // the client (piuweb) went away
     polls(10);
     check("client gone: the sequence let go", (bytes_t[2] & (1 << (C2 - 16))) != 0 && bytes_t[0] == 0xFF);
@@ -249,6 +372,7 @@ static void port_tests(void) {
 
 int main(void) {
     logic_tests();
+    stepclock_tests();
     port_tests();
     printf("%s\n", fails ? "FAILED" : "all passed");
     return fails ? 1 : 0;
