@@ -20,6 +20,8 @@
 #include <arpa/inet.h>
 #include <math.h>
 #include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
 
 //char bytes_t[4];
 //char bytes_tb[2];
@@ -169,11 +171,46 @@ void KeyHandler_Twitch_Exit(void) {
  * no autoplay: the client that turned it on (the profile web's live pages,
  * IMPER-85) is the only one that may keep it on. */
 static struct seqplay seqp;          /* `sq`: the 3D autoplay's press sequence (seqplay.h) */
-static struct stepclock stepc;       /* `sq s`: ... anchored in the game's own step clock (stepclock.h) */
+static struct stepclock stepc;       /* ... timed on the game's own step clock (stepclock.h) */
 static long long mono_ms(void) {
   struct timespec tv;
   clock_gettime(CLOCK_MONOTONIC, &tv);
   return (long long)tv.tv_sec * 1000 + tv.tv_nsec / 1000000;
+}
+
+/* The song-load gate (menugl/gate3d.h), for games without a step clock (seqplay.h): the game's own
+ * gate3d.wait line -> 0 none, 1 held, 2 released; *since = its wait, *at = CLOCK_MONOTONIC ms of the
+ * file's last write (the release: the game rewrites the file when the gate opens).  Raw open / read
+ * (the games' helpers hook open()). */
+#define GATE_POLL_MS 20
+/* The gate starts a sequence only this long after the release: a game with a step clock may make its
+ * judge struct at the stage's load (XX), after the first scan missed it; its clock must win (the start
+ * stays the release time, so a game without one loses nothing: its notes come >= lead_ms after it). */
+#define GATE_WAIT_MS 2000
+int twitch_gate_wait_ms = GATE_WAIT_MS;   /* (tests) */
+static long long gate_check_ms = 0;
+static int gate_read(long long* since, long long* at) {
+  char path[300], b[256];
+  const char* g = getenv("_PIUWEB_GATE_PATH");
+  snprintf(path, sizeof(path), "%s.wait", (g && *g) ? g : "/tmp/piuweb/gate3d");
+  int fd = (int)syscall(SYS_open, path, O_RDONLY | O_CLOEXEC, 0);
+  if(fd < 0) return 0;
+  long n = (long)syscall(SYS_read, fd, b, sizeof(b) - 1);
+  struct stat st;
+  int sok = fstat(fd, &st) == 0;
+  syscall(SYS_close, fd);
+  if(n <= 0) return 0;
+  b[n] = 0;
+  int r = seq_gate_state(b, (int)getpid(), since);
+  if(r && sok) {
+    struct timespec rt;
+    clock_gettime(CLOCK_REALTIME, &rt);
+    long long age = ((long long)rt.tv_sec - (long long)st.st_mtim.tv_sec) * 1000 +
+                    ((long long)rt.tv_nsec - (long long)st.st_mtim.tv_nsec) / 1000000;
+    if(age < 0) age = 0;
+    *at = mono_ms() - age;
+  } else *at = mono_ms();
+  return r;
 }
 
 static void TwitchReleaseAll(void) {
@@ -381,15 +418,14 @@ int HandleBuffer(int deploy_full) {
           break;
         }
 
-        /* `sq ...`: a press sequence replayed on the shim's own clock (seqplay.h) */
+        /* `sq ...`: a press sequence the shim replays by itself (seqplay.h: c, e, go, ?) */
         if(strcmp(fs, "sq") == 0) {
           char reply[240];
           const char* a = f2 < f ? f2 + 1 : "";
           while(*a == ' ') a++;
-          if(a[0] == 's') { sc_command(&stepc, a + 1); break; }
           seq_command(&seqp, a, mono_ms(), reply, sizeof(reply));
           if(a[0] == 'c') sc_disarm(&stepc);
-          else if(a[0] == 'e' && seqp.n > 0) sc_arm(&stepc);
+          else if(a[0] == 'g' && seqp.go) { sc_arm(&stepc); gate_check_ms = 0; }
           if(a[0] == '?' && reply[0]) {          /* + the step clock's state */
             size_t l = strlen(reply);
             if(l && reply[l - 1] == '\n') reply[--l] = 0;
@@ -509,20 +545,32 @@ void KeyHandler_Twitch_Poll(void) {
   bytes_tf[1] = bytes_gf[1];
   memcpy(bytes_ts, bytes_gs, sizeof(bytes_ts));
   {
-    /* the sequence: on the game's own step clock once it has locked onto this stage, else on the anchor */
+    /* the sequence (seqplay.h): after go, on the game's own step clock, else (no step clock in this game)
+     * from the song-load gate's opening; nothing from the web server times it */
     long long now = mono_ms();
-    int64_t song = 0, host = seqp.anchored ? now - seqp.anchor_ms : SC_HOST_NONE;
-    uint32_t sw;
-    switch(sc_poll(&stepc, now, seqp.n > 0, host, &song)) {
-    case SC_SONG: sw = seq_step_song(&seqp, song, SEQ_SRC_STEP); break;
-    case SC_END: {                         /* the stage is over: its sequence goes */
-      int32_t keep = seqp.offset_ms;
+    int64_t step = 0;
+    uint32_t sw = 0xFFFFFFFFu;
+    int r = sc_poll(&stepc, now, seqp.n > 0, &step);
+    if(r == SC_END) {                      /* the stage is over: its sequence goes */
       seq_clear(&seqp);
-      seqp.offset_ms = keep;
-      sw = 0xFFFFFFFFu;
-      break;
-    }
-    default: sw = seq_step(&seqp, now); break;
+    } else if(r == SC_SONG && seqp.go) {
+      seqp.src = SEQ_SRC_STEP;
+      seqp.frames_ok = 1;                  /* the clock moves once a frame: each press / release spans a frame */
+      seqp.frame = stepc.frames;
+      sw = seq_step_song(&seqp, step - seqp.lead_ms, SEQ_SRC_STEP);
+    } else if(seqp.go && seqp.src != SEQ_SRC_STEP && sc_noclock(&stepc)) {
+      if(now - gate_check_ms >= (seqp.src == SEQ_SRC_GATE ? 250 : GATE_POLL_MS)) {
+        long long since = 0, at = 0;
+        int g = gate_read(&since, &at);
+        gate_check_ms = now;
+        if(seqp.src == SEQ_SRC_NONE && g == 2 && now - at >= twitch_gate_wait_ms) {   /* released (also before go) */
+          seqp.src = SEQ_SRC_GATE; seqp.t0_ms = at; seqp.gate_since = since;
+        } else if(seqp.src == SEQ_SRC_GATE && g == 1 && since != seqp.gate_since) {
+          seq_clear(&seqp);                                /* the next stage is held: this one is over */
+        }
+      }
+      seqp.frames_ok = 0;
+      if(seqp.go && seqp.src == SEQ_SRC_GATE) sw = seq_step_song(&seqp, now - seqp.t0_ms - seqp.lead_ms, SEQ_SRC_GATE);
     }
     if(seqp.n == 0) sc_disarm(&stepc);
     if(sw != 0xFFFFFFFFu)

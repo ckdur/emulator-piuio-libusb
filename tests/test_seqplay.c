@@ -49,9 +49,12 @@ static struct seqplay S;   // big: static
 
 static int down(uint32_t w, int bit) { return !(w & (1u << bit)); }
 
+// the sequence on a song time (the lead taken off), as twitch.c steps it
+static uint32_t at(int64_t song) { return seq_step_song(&S, song, SEQ_SRC_GATE); }
+
 static void logic_tests(void) {
     seq_clear(&S);
-    check("empty, not anchored: nothing held", seq_step(&S, 1000) == 0xFFFFFFFFu);
+    check("empty, no go: nothing held", at(1000) == 0xFFFFFFFFu);
     check("coin bit refused", seq_add(&S, 0, 10, 1) == -1);
     check("TEST bit refused", seq_add(&S, 0, 9, 1) == -1);
     check("P1 C accepted", seq_add(&S, 1000, C1, 1) == 0);
@@ -60,19 +63,20 @@ static void logic_tests(void) {
     seq_add(&S, 1060, C2, 0);
     seq_add(&S, 2000, UL1, 1);         // a hold
     seq_add(&S, 3000, UL1, 0);
-    check("not anchored: nothing pressed", seq_step(&S, 5000) == 0xFFFFFFFFu);
+    check("buffered, no go: nothing pressed", at(1000) == 0xFFFFFFFFu && S.idx == 0);
 
-    seq_anchor(&S, 10000);             // song time 0 at mono 10000 ms
-    check("before the first event: nothing", seq_step(&S, 10999) == 0xFFFFFFFFu);
-    uint32_t w = seq_step(&S, 11000);
+    seq_go(&S, 118);
+    check("go: lead kept, not started", S.go && S.lead_ms == 118 && S.src == SEQ_SRC_NONE);
+    check("before the first event: nothing", at(999) == 0xFFFFFFFFu);
+    uint32_t w = at(1000);
     check("at 1000 ms: P1 C and P2 C down", down(w, C1) && down(w, C2) && !down(w, UL1));
-    w = seq_step(&S, 11030);
+    w = at(1030);
     check("still down at 1030", down(w, C1) && down(w, C2));
-    w = seq_step(&S, 11060);
+    w = at(1060);
     check("released at 1060", !down(w, C1) && !down(w, C2));
-    w = seq_step(&S, 12500);
+    w = at(2500);
     check("hold: UL down at 2500", down(w, UL1));
-    w = seq_step(&S, 13001);
+    w = at(3001);
     check("hold released after 3000", !down(w, UL1));
 
     // a tap whose down and up fall in one poll: down this poll, up the next
@@ -81,67 +85,112 @@ static void logic_tests(void) {
     seq_add(&S, 110, DR1, 0);
     seq_add(&S, 500, DR1, 1);
     seq_add(&S, 540, DR1, 0);
-    seq_anchor(&S, 0);
-    check("poll before: nothing", seq_step(&S, 50) == 0xFFFFFFFFu);
-    w = seq_step(&S, 120);             // both due: the game must still see the tap
+    seq_go(&S, 0);
+    check("poll before: nothing", at(50) == 0xFFFFFFFFu);
+    w = at(120);                       // both due: the game must still see the tap
     check("short tap in one poll: down", down(w, DR1));
-    w = seq_step(&S, 121);
+    w = at(121);
     check("short tap: up on the next poll", !down(w, DR1));
 
-    // an anchor in the past: the past is applied silently, not as a burst of taps
+    // frames (step clock, seqplay.h): each panel keeps a state SEQ_MIN_FRAMES clock moves; a 37 ms drill
+    // (18 / 19 ms) waits for the frames, the other panels do not wait for it
+    seq_clear(&S);
+    seq_add(&S, 100, C1, 1); seq_add(&S, 118, C1, 0); seq_add(&S, 137, C1, 1); seq_add(&S, 155, C1, 0);
+    seq_add(&S, 120, UL1, 1); seq_add(&S, 200, UL1, 0);
+    seq_go(&S, 0);
+    S.frames_ok = 1;
+    S.frame = 10; w = seq_step_song(&S, 100, SEQ_SRC_STEP);
+    check("frames: C down at 100", down(w, C1));
+    S.frame = 11; w = seq_step_song(&S, 119, SEQ_SRC_STEP);
+    check("frames: C up due, one frame only: still down", down(w, C1));
+    S.frame = 12; w = seq_step_song(&S, 125, SEQ_SRC_STEP);
+    check("frames: two frames: C up; UL down on time", !down(w, C1) && down(w, UL1));
+    S.frame = 13; w = seq_step_song(&S, 140, SEQ_SRC_STEP);
+    check("frames: the next C due, one frame up: still up", !down(w, C1));
+    S.frame = 14; w = seq_step_song(&S, 150, SEQ_SRC_STEP);
+    check("frames: the next C down", down(w, C1));
+    S.frame = 15; w = seq_step_song(&S, 160, SEQ_SRC_STEP);
+    check("frames: its up waits a frame", down(w, C1));
+    S.frame = 16; w = seq_step_song(&S, 170, SEQ_SRC_STEP);
+    check("frames: up, UL still held", !down(w, C1) && down(w, UL1));
+    S.frame = 17; w = seq_step_song(&S, 300, SEQ_SRC_STEP);
+    check("frames: all applied in the end", w == 0xFFFFFFFFu && S.idx == S.n);
+    // the same with no frame count (gate): polls only
+    seq_go(&S, 0);
+    S.frames_ok = 0;
+    check("no frames: C down", down(at(100), C1));
+    check("no frames: C up at 119 (next poll)", !down(at(119), C1));
+    check("no frames: C down at 140", down(at(140), C1));
+
+    // a start in the past (a late go): the past is applied silently, not as a burst of taps
     seq_clear(&S);
     for(int i = 0; i < 50; i++) { seq_add(&S, i * 100, C1, 1); seq_add(&S, i * 100 + 50, C1, 0); }
     seq_add(&S, 10000, UL1, 1);        // a long hold that started in the past
     seq_add(&S, 20000, UL1, 0);
-    seq_anchor(&S, 100000);
-    w = seq_step(&S, 100000 + 15000);  // joined at song 15 s
-    check("late anchor: the hold that started before is held", down(w, UL1));
-    check("late anchor: no old tap pressed", !down(w, C1));
+    seq_go(&S, 118);
+    S.src = SEQ_SRC_STEP;
+    w = seq_step_song(&S, 15000, SEQ_SRC_STEP);   // joined at song 15 s
+    check("late go: the hold that started before is held", down(w, UL1));
+    check("late go: no old tap pressed", !down(w, C1));
     char out[200];
     seq_command(&S, "?", 115000, out, sizeof(out));
-    check("late anchor: index past the old taps", strncmp(out, "sq 102 101 1 100000 0 115000 ", 29) == 0);
+    check("sq ?: index past the old taps, go, step, song, lead", strcmp(out, "sq 102 101 1 2 15000 115000 FFFFFFFE 118\n") == 0);
 
-    // offset: + = later
+    // the tail: the sequence clears itself SEQ_TAIL_MS after its last event
     seq_clear(&S);
     seq_add(&S, 1000, C1, 1);
     seq_add(&S, 1100, C1, 0);
-    seq_anchor(&S, 0);
-    seq_offset(&S, 40);
-    check("offset +40: not yet at 1020", !down(seq_step(&S, 1020), C1));
-    check("offset +40: down at 1040", down(seq_step(&S, 1040), C1));
-    seq_offset(&S, 99999);
-    check("offset clamped", S.offset_ms == SEQ_OFFSET_MAX);
-    seq_offset(&S, 0);
-
-    // the tail: the sequence clears itself SEQ_TAIL_MS after its last event
-    seq_step(&S, 1200);
+    seq_go(&S, 0);
+    at(1200);
     check("after the last event, within the tail: still loaded", S.n == 2);
-    seq_step(&S, 1100 + SEQ_TAIL_MS + 1);
-    check("after the tail: cleared", S.n == 0 && !S.anchored);
+    at(1100 + SEQ_TAIL_MS + 1);
+    check("after the tail: cleared", S.n == 0 && !S.go);
 
-    // unsorted input is sorted at the anchor (stable at equal times)
+    // unsorted input is sorted at go (stable at equal times)
     seq_clear(&S);
     seq_add(&S, 300, C1, 1);
     seq_add(&S, 100, UL1, 1);
     seq_add(&S, 200, UL1, 0);
     seq_add(&S, 400, C1, 0);
-    seq_anchor(&S, 0);
-    check("unsorted: UL at 150", down(seq_step(&S, 150), UL1));
-    w = seq_step(&S, 350);
+    seq_go(&S, 0);
+    check("unsorted: UL at 150", down(at(150), UL1));
+    w = at(350);
     check("unsorted: C at 350, UL up", down(w, C1) && !down(w, UL1));
+
+    // a source change (gate -> step clock) catches up silently
+    seq_clear(&S);
+    seq_add(&S, 100, C1, 1); seq_add(&S, 160, C1, 0);
+    seq_add(&S, 1000, UL1, 1); seq_add(&S, 1060, UL1, 0);
+    seq_go(&S, 0);
+    check("gate: pressed at 100", down(at(100), C1));
+    w = seq_step_song(&S, 2000, SEQ_SRC_STEP);
+    check("step after gate, past: nothing pressed, all applied", w == 0xFFFFFFFFu && S.idx == 4);
 
     // the wire parser
     seq_clear(&S);
+    seq_command(&S, "go 100", 0, out, sizeof(out));
+    check("sq go with no events: nothing", !S.go);
     seq_command(&S, "e 1000,2,1 1060,2,0 -500,0,1 -400,0,0 junk", 0, out, sizeof(out));
     check("sq e: four events (negative times too)", S.n == 4);
     seq_command(&S, "e 0,10,1", 0, out, sizeof(out));
     check("sq e: a coin is dropped", S.n == 4);
+    seq_command(&S, "go 118", 0, out, sizeof(out));
+    check("sq go: go, lead", S.go && S.lead_ms == 118);
+    seq_command(&S, "go 99999", 0, out, sizeof(out));
+    check("sq go: lead clamped", S.lead_ms == SEQ_LEAD_MAX);
     seq_command(&S, "a 5000", 0, out, sizeof(out));
-    check("sq a: anchored", S.anchored && S.anchor_ms == 5000);
     seq_command(&S, "o -25", 0, out, sizeof(out));
-    check("sq o: offset", S.offset_ms == -25);
+    check("the old sq a / o do nothing", S.go && S.n == 4);
     seq_command(&S, "c", 0, out, sizeof(out));
-    check("sq c: cleared, offset kept", S.n == 0 && !S.anchored && S.offset_ms == -25);
+    check("sq c: cleared", S.n == 0 && !S.go);
+
+    // the gate file
+    long long since = 0;
+    check("gate: wait of this process", seq_gate_state("W1 77 12345 wait D/1/2/x.NX\n", 77, &since) == 1 && since == 12345);
+    check("gate: go", seq_gate_state("W1 77 12345 go D/1/2/x.NX\n", 77, &since) == 2);
+    check("gate: timeout", seq_gate_state("W1 77 12346 timeout RUN 12 -n\n", 77, &since) == 2 && since == 12346);
+    check("gate: another process", seq_gate_state("W1 78 12345 go x\n", 77, &since) == 0);
+    check("gate: junk", seq_gate_state("G1 arm 5\n", 77, &since) == 0);
 
     // The PIUIO bytes every PIUIO game reads, the MK3 / MK5 ports (src/platform/piuio_decode.h: byte 0 P1 and
     // byte 2 P2, bits 0..4 UL UR C DL DR, active low) and the older / newer games alike: each of the ten
@@ -151,8 +200,8 @@ static void logic_tests(void) {
     for(int i = 0; i < 10; i++) {
         seq_clear(&S);
         seq_add(&S, 0, panels[i], 1);
-        seq_anchor(&S, 0);
-        uint32_t w = seq_step(&S, 10);
+        seq_go(&S, 0);
+        uint32_t w = at(10);
         uint8_t b[4] = {(uint8_t)w, (uint8_t)(w >> 8), (uint8_t)(w >> 16), (uint8_t)(w >> 24)};
         int byte = panels[i] / 8, bit = panels[i] % 8;
         for(int k = 0; k < 4; k++) {
@@ -168,6 +217,7 @@ static void logic_tests(void) {
 // a judge struct as the games have it (JUDGE.md: +8 P, +0xc I, +0x10 D, +0x14 Miss, +0x18 MaxJudge,
 // +0x1c regions 4, the step clock at +0x68), in this process's own .bss: the scan finds it
 static struct { float w[7]; int32_t regions; float rest[32]; } __attribute__((aligned(16))) fake_judge;
+extern int twitch_gate_wait_ms;       // twitch.c
 static void fake_judge_init(float P) {
     memset(&fake_judge, 0, sizeof(fake_judge));
     fake_judge.w[2] = P; fake_judge.w[3] = 41.666668f; fake_judge.w[4] = 41.666668f;
@@ -208,50 +258,38 @@ static void stepclock_tests(void) {
     check("sc_detect: the hint first", sc_detect(a, b, 200, 0x50) == 0x50);
     check("sc_detect: nothing runs", sc_detect(b, b, 200, 0) == 0);
 
-    // the lock (sc_feed): lead 120 ms
+    // the lock (sc_feed)
     memset(&C, 0, sizeof(C));
-    sc_command(&C, " 120 0x68");
-    check("sq s: enabled, lead, offset hint", C.enabled && C.lead_ms == 120 && C.off_hint == 0x68 && C.off == 0x68);
-    int64_t song = 0;
-    check("not armed: nothing", sc_feed(&C, 1000, 1, 500, SC_HOST_NONE, &song) == SC_NONE);
+    int64_t step = 0;
+    check("no struct scanned yet: not 'no clock'", !sc_noclock(&C));
+    C.scans = 1;
+    check("scanned, never found: no clock (the gate starts it)", sc_noclock(&C));
+    C.ever_found = 1;
+    check("found once: a clock game", !sc_noclock(&C));
+    check("no go: nothing", sc_feed(&C, 1000, 1, 500, &step) == SC_NONE);
     sc_arm(&C);
-    check("armed, clock at 0 (stage held): nothing", sc_feed(&C, 2000, 1, 0, SC_HOST_NONE, &song) == SC_NONE && C.zero_seen);
-    check("first move: running, new stage: locked", sc_feed(&C, 3016, 1, 16, SC_HOST_NONE, &song) == SC_SONG && C.locked);
-    check("song = clock - lead", song == 16 - 120);
-    check("between frames: extrapolated", sc_feed(&C, 3026, 1, 16, SC_HOST_NONE, &song) == SC_SONG && song == 16 + 10 - 120);
-    check("extrapolation capped", sc_feed(&C, 3200, 1, 16, SC_HOST_NONE, &song) == SC_SONG && song == 16 + SC_EXTRAP_MS - 120);
-    check("+42 ms jump followed", sc_feed(&C, 3210, 1, 16 + 42 + 194, SC_HOST_NONE, &song) == SC_SONG && song == 252 - 120);
-    check("a host anchor far off does not move it", sc_feed(&C, 3220, 1, 260, 5000, &song) == SC_SONG && song == 260 - 120);
-    check("clock back at 0: the stage ended", sc_feed(&C, 9000, 1, 0, SC_HOST_NONE, &song) == SC_END && !C.locked);
-    check("after the end: not armed", sc_feed(&C, 9100, 1, 30, SC_HOST_NONE, &song) == SC_NONE);
+    check("go, clock at 0 (stage held): nothing", sc_feed(&C, 2000, 1, 0, &step) == SC_NONE);
+    check("first move: running: locked", sc_feed(&C, 3016, 1, 16, &step) == SC_SONG && C.locked);
+    check("step = the clock", step == 16);
+    check("between frames: extrapolated", sc_feed(&C, 3026, 1, 16, &step) == SC_SONG && step == 16 + 10);
+    check("extrapolation capped", sc_feed(&C, 3200, 1, 16, &step) == SC_SONG && step == 16 + SC_EXTRAP_MS);
+    check("+42 ms jump followed", sc_feed(&C, 3210, 1, 16 + 42 + 194, &step) == SC_SONG && step == 252);
+    check("clock back at 0: the stage ended", sc_feed(&C, 9000, 1, 0, &step) == SC_END && !C.locked);
+    check("after the end: not armed", sc_feed(&C, 9100, 1, 30, &step) == SC_NONE);
     // a stale clock that does not run is never locked
     sc_disarm(&C); sc_arm(&C);
-    check("armed on a frozen clock: nothing", sc_feed(&C, 10000, 1, 900, SC_HOST_NONE, &song) == SC_NONE &&
-          sc_feed(&C, 10500, 1, 900, SC_HOST_NONE, &song) == SC_NONE);
-    // a clock already far into a song (the sequence came late): only with the server's anchor
+    check("go on a frozen clock: nothing", sc_feed(&C, 10000, 1, 900, &step) == SC_NONE &&
+          sc_feed(&C, 10500, 1, 900, &step) == SC_NONE);
+    // a go that comes while the song already plays: locked at the clock's value (no server check)
     sc_disarm(&C); sc_arm(&C);
-    sc_feed(&C, 20000, 1, 30000, SC_HOST_NONE, &song);
-    check("late, running, no anchor: no lock", sc_feed(&C, 20016, 1, 30016, SC_HOST_NONE, &song) == SC_NONE);
-    check("late, the anchor 3 s off: no lock", sc_feed(&C, 20032, 1, 30032, 30032 - 120 - 3000, &song) == SC_NONE);
-    check("late, the anchor agrees: locked", sc_feed(&C, 20048, 1, 30048, 30048 - 120 + 400, &song) == SC_SONG && song == 30048 - 120);
-    check("a jump back: another stage", sc_feed(&C, 20064, 1, 2000, SC_HOST_NONE, &song) == SC_END);
-    check("struct gone: no lock", (sc_arm(&C), sc_feed(&C, 30000, 0, 0, SC_HOST_NONE, &song)) == SC_NONE && !C.locked);
-    sc_command(&C, " -");
-    check("sq s -: off", !C.enabled);
-
-    // seq_step_song: the sequence on the step clock, a source change catches up silently
-    seq_clear(&S);
-    seq_add(&S, 100, C1, 1); seq_add(&S, 160, C1, 0);
-    seq_add(&S, 1000, UL1, 1); seq_add(&S, 1060, UL1, 0);
-    check("step source, before: nothing", seq_step_song(&S, 50, SEQ_SRC_STEP) == 0xFFFFFFFFu);
-    check("step source: pressed at 100", down(seq_step_song(&S, 100, SEQ_SRC_STEP), C1));
-    seq_anchor(&S, 0);                 // a server anchor afterwards: recorded, the playback stays
-    check("an anchor under the step clock keeps the index", S.idx == 1 && S.anchored);
-    check("step source: released at 160", !down(seq_step_song(&S, 170, SEQ_SRC_STEP), C1));
-    seq_offset(&S, 40);
-    check("offset on the step clock: + = later", !down(seq_step_song(&S, 1020, SEQ_SRC_STEP), UL1) &&
-          down(seq_step_song(&S, 1040, SEQ_SRC_STEP), UL1));
-    seq_offset(&S, 0);
+    sc_feed(&C, 20000, 1, 30000, &step);
+    check("late go, running: locked at the clock now", sc_feed(&C, 20016, 1, 30016, &step) == SC_SONG && step == 30016);
+    check("a jump back: another stage", sc_feed(&C, 20032, 1, 2000, &step) == SC_END);
+    sc_arm(&C);
+    sc_feed(&C, 30000, 1, 500, &step); sc_feed(&C, 30016, 1, 516, &step);
+    check("struct gone while locked: the stage ended", sc_feed(&C, 30032, 0, 0, &step) == SC_END && !C.locked);
+    check("struct gone, armed: nothing", (sc_arm(&C), sc_feed(&C, 30048, 0, 0, &step)) == SC_NONE);
+    sc_disarm(&C);
 }
 
 // -- end to end through the twitch port --------------------------------------------
@@ -303,6 +341,8 @@ static void port_tests(void) {
     setenv("_PIUIOEMU_TWITCH_PORT", env, 1);
     KeyHandler_Twitch_Init();
     int s = client();
+    memset(&fake_judge, 0, sizeof(fake_judge));   // (the logic tests left a valid one: no step clock at first)
+    twitch_gate_wait_ms = 0;                       // the gate tests below time from the release itself
 
     // a long list in many lines (more than one recv of 255 bytes)
     ask(s, "sq c\n");
@@ -316,32 +356,96 @@ static void port_tests(void) {
     send(s, big, strlen(big), 0);
     polls(40);
     const char* st = ask(s, "sq ?\n");
-    check("sq ?: 200 events loaded, not anchored", strncmp(st, "sq 200 0 0 ", 11) == 0);
+    check("sq ?: 200 events loaded, no go", strncmp(st, "sq 200 0 0 0 ", 13) == 0);
 
-    long long t0 = now_ms();
-    snprintf(line, sizeof(line), "sq e 300,%d,1 400,%d,0\nsq a %lld\n", DR1, DR1, t0);   // DR at 300 ms from now
-    ask(s, line);                      // (~20 ms of polls)
-    check("anchored, nothing pressed yet", (bytes_t[0] & (1 << DR1)) != 0);
-    while(now_ms() < t0 + 320) polls(1);
-    check("DR pressed by the shim's own clock at ~300 ms", (bytes_t[0] & (1 << DR1)) == 0);
-    while(now_ms() < t0 + 420) polls(1);
-    check("DR released at ~400 ms", (bytes_t[0] & (1 << DR1)) != 0);
+    // no step clock in this process yet (fake_judge zeroed): the song-load gate starts the sequence
+    char gpath[64], wpath[80];
+    snprintf(gpath, sizeof(gpath), "/tmp/test_seqplay_gate.%d", (int)getpid());
+    snprintf(wpath, sizeof(wpath), "%s.wait", gpath);
+    setenv("_PIUWEB_GATE_PATH", gpath, 1);
+    FILE* wf = fopen(wpath, "w"); fprintf(wf, "W1 %d 1000 wait D/1/2/x.NX\n", (int)getpid()); fclose(wf);
+    snprintf(line, sizeof(line), "sq c\nsq e 300,%d,1 400,%d,0\nsq go 200\n", DR1, DR1);
+    ask(s, line);
+    long long w0 = now_ms();
+    while(now_ms() < w0 + 300) polls(1);            // held: the scan finishes, nothing found
+    check("gate held: nothing pressed", (bytes_t[0] & (1 << DR1)) != 0);
+    wf = fopen(wpath, "w"); fprintf(wf, "W1 %d 1000 go D/1/2/x.NX\n", (int)getpid()); fclose(wf);
+    long long r0 = now_ms();                        // released: DR at r0 + 300 + 200
+    int g_down = -1, g_up = -1;
+    while(now_ms() < r0 + 700) {
+        polls(1);
+        int t = (int)(now_ms() - r0);
+        if(g_down < 0 && (bytes_t[0] & (1 << DR1)) == 0) g_down = t;
+        if(g_down >= 0 && g_up < 0 && (bytes_t[0] & (1 << DR1)) != 0) g_up = t;
+    }
+    printf("     gate: DR down at %d, up at %d (want 500, 600)\n", g_down, g_up);
+    check("gate: DR pressed at release + 300 + lead 200", g_down >= 495 && g_down <= 530);
+    check("gate: DR released at release + 400 + 200", g_up >= 595 && g_up <= 630);
+    st = ask(s, "sq ?\n");
+    check("sq ?: src gate", strncmp(st, "sq 2 2 1 1 ", 11) == 0);
+    // a late go: the gate opened 200 ms before
+    snprintf(line, sizeof(line), "sq c\nsq e 300,%d,1 400,%d,0\n", C1, C1);
+    ask(s, line);
+    wf = fopen(wpath, "w"); fprintf(wf, "W1 %d 2000 go D/1/2/y.NX\n", (int)getpid()); fclose(wf);
+    r0 = now_ms();
+    while(now_ms() < r0 + 200) polls(1);
+    send(s, "sq go 100\n", 10, 0);                 // C at r0 + 300 + 100 (the file's mtime)
+    g_down = -1;
+    while(now_ms() < r0 + 600) {
+        polls(1);
+        if(g_down < 0 && (bytes_t[0] & (1 << C1)) == 0) g_down = (int)(now_ms() - r0);
+    }
+    printf("     late gate: C down at %d (want 400)\n", g_down);
+    check("late go: C pressed at the release (mtime) + 300 + 100", g_down >= 395 && g_down <= 415);
+    // the next stage held: the sequence goes
+    snprintf(line, sizeof(line), "sq c\nsq e 300,%d,1 10000,%d,0\nsq go 0\n", C1, C1);
+    ask(s, line);
+    while(!strstr(st = ask(s, "sq ?\n"), " 1 1 ")) polls(5);
+    wf = fopen(wpath, "w"); fprintf(wf, "W1 %d 3000 wait D/1/2/z.NX\n", (int)getpid()); fclose(wf);
+    polls(150);
+    st = ask(s, "sq ?\n");
+    check("gate: a new wait (the next stage) drops the sequence", strncmp(st, "sq 0 0 ", 7) == 0);
+    unlink(wpath);
+
+    // the gate waits twitch_gate_wait_ms after the release (a step clock found meanwhile wins); the start
+    // stays the release: what fell in the wait is applied silently, later events on time
+    twitch_gate_wait_ms = 500;
+    snprintf(line, sizeof(line), "sq c\nsq e 100,%d,1 200,%d,0 900,%d,1 1000,%d,0\nsq go 0\n", DR1, DR1, DR1, DR1);
+    ask(s, line);
+    wf = fopen(wpath, "w"); fprintf(wf, "W1 %d 3500 go D/1/2/w.NX\n", (int)getpid()); fclose(wf);
+    r0 = now_ms();
+    int early = 0;
+    g_down = -1;
+    while(now_ms() < r0 + 1000) {
+        polls(1);
+        int t = (int)(now_ms() - r0);
+        if((bytes_t[0] & (1 << DR1)) == 0) { if(t < 800) early = 1; else if(g_down < 0) g_down = t; }
+    }
+    printf("     gate wait: DR down at %d (want 900), early press %d\n", g_down, early);
+    check("gate wait: nothing in the wait pressed, the next tap at release + 900", !early && g_down >= 895 && g_down <= 925);
+    twitch_gate_wait_ms = 0;
+    unlink(wpath);
 
     // a `d` press of the live pad page and the sequence add up (AND, active low)
-    snprintf(line, sizeof(line), "d FFFFFFFE\nsq c\nsq e 0,%d,1 5000,%d,0\nsq a %lld\n", C2, C2, now_ms());
+    wf = fopen(wpath, "w"); fprintf(wf, "W1 %d 4000 go D/1/2/x.NX\n", (int)getpid()); fclose(wf);
+    snprintf(line, sizeof(line), "d FFFFFFFE\nsq c\nsq e 0,%d,1 5000,%d,0\nsq go 0\n", C2, C2);
     ask(s, line);
-    polls(3);
+    polls(30);
     check("d and sq together: UL1 (d) and C2 (sq)", (bytes_t[0] & 1) == 0 && (bytes_t[2] & (1 << (C2 - 16))) == 0);
+    unlink(wpath);
 
-    // the anchor inside the game: `sq s` finds the fake judge struct in this process's memory and presses
-    // by its clock; the server's anchor is far off (2 s) and must not matter
+    // the step clock: the fake judge struct in this process's memory, made after go (XX makes it at the
+    // stage's load): after go the shim looks again every SC_RESCAN_ARMED_MS, not SC_RESCAN_MS
+    snprintf(line, sizeof(line), "d FFFFFFFF\nsq c\nsq e 500,%d,1 560,%d,0 900,%d,1 960,%d,0\nsq go 120\n",
+             DR1, DR1, C1, C1);
+    ask(s, line);
+    polls(50);
     fake_judge_init(75.0f);
     *fake_clock() = 0;
-    snprintf(line, sizeof(line), "d FFFFFFFF\nsq c\nsq s 120 0x68\nsq e 500,%d,1 560,%d,0 900,%d,1 960,%d,0\nsq a %lld\n",
-             DR1, DR1, C1, C1, now_ms() + 2000);
-    ask(s, line);
-    for(int i = 0; i < 100 && !strstr(st = ask(s, "sq ?\n"), " sc 1 0 0x68 1 "); i++) polls(5);   // the scan thread
-    check("sq ?: the struct found, clock +0x68", strstr(st, " sc 1 0 0x68 1 ") != NULL);
+    long long f0 = now_ms();
+    for(int i = 0; i < 1000 && !strstr(st = ask(s, "sq ?\n"), " sc 1 "); i++) polls(5);   // the scan thread
+    printf("     struct made after go: found after %lld ms\n", now_ms() - f0);
+    check("sq ?: the struct made after go found within 2 s", strstr(st, " sc 1 ") != NULL && now_ms() - f0 < 2000);
     long long g0 = now_ms();           // the stage starts: the clock runs from 0 (by frames of 16 ms)
     int pressed_at = -1, released_at = -1, c1_at = -1;
     while(now_ms() < g0 + 1100) {
@@ -357,16 +461,39 @@ static void port_tests(void) {
     check("DR released at 560 + 120", released_at >= 680 - 16 && released_at <= 680);
     check("C pressed at 900 + 120", c1_at >= 1020 - 16 && c1_at <= 1020);
     st = ask(s, "sq ?\n");
-    check("sq ?: locked", strstr(st, " sc 1 1 0x68 1 ") != NULL);
+    check("sq ?: step source, locked, +0x68", strncmp(st, "sq 4 ", 5) == 0 && strstr(st, " 1 2 ") && strstr(st, " sc 1 0x68 1 ") != NULL);
     *fake_clock() = 0;                 // the stage ends (C1's release at 960 + 120 is still ahead): the sequence is dropped
     polls(5);
     st = ask(s, "sq ?\n");
     check("stage over (clock 0): the sequence dropped", strncmp(st, "sq 0 0 ", 7) == 0);
+    // a late go on the step clock: the song already 3 s in
+    snprintf(line, sizeof(line), "sq c\nsq e 3500,%d,1 3560,%d,0 100,%d,1 160,%d,0\n", DR1, DR1, C1, C1);
+    ask(s, line);
+    g0 = now_ms() - 3000;
+    for(int i = 0; i < 20; i++) { *fake_clock() = (float)((now_ms() - g0) / 16 * 16); polls(1); }
+    send(s, "sq go 120\n", 10, 0);
+    pressed_at = -1; c1_at = -1;
+    while(now_ms() < g0 + 3800) {
+        float clk = (float)((now_ms() - g0) / 16 * 16);
+        *fake_clock() = clk;
+        polls(1);
+        if(pressed_at < 0 && (bytes_t[0] & (1 << DR1)) == 0) pressed_at = (int)clk;
+        if(c1_at < 0 && (bytes_t[0] & (1 << C1)) == 0) c1_at = (int)clk;
+    }
+    printf("     late step: DR down at %d (want 3620), C %d (past: never)\n", pressed_at, c1_at);
+    check("late go on the step clock: DR at 3500 + 120, the past not pressed", pressed_at >= 3620 - 16 && pressed_at <= 3620 && c1_at < 0);
+    *fake_clock() = 0;
+    polls(5);
     fake_judge.regions = 0;            // (no struct for the rest)
+    snprintf(line, sizeof(line), "sq c\nsq e 0,%d,1 50000,%d,0\n", C2, C2);
+    ask(s, line);
 
     close(s);                          // the client (piuweb) went away
     polls(10);
     check("client gone: the sequence let go", (bytes_t[2] & (1 << (C2 - 16))) != 0 && bytes_t[0] == 0xFF);
+    char wpath2[80];
+    snprintf(wpath2, sizeof(wpath2), "/tmp/test_seqplay_gate.%d.wait", (int)getpid());
+    unlink(wpath2);
     KeyHandler_Twitch_Exit();
 }
 

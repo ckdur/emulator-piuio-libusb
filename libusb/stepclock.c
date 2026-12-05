@@ -56,35 +56,33 @@ int sc_detect(const float* a, const float* b, double dt_ms, int hint) {
 }
 
 void sc_reset(struct stepclock* c) {
-  int en = c->enabled, hint = c->off_hint;
-  int32_t lead = c->lead_ms;
-  memset(c, 0, sizeof(*c));
-  c->enabled = en; c->off_hint = hint; c->lead_ms = lead;
+  c->armed = 0; c->locked = 0; c->have_last = 0; c->lock_max = 0;
 }
 
 void sc_arm(struct stepclock* c) {
-  if(c->armed || c->locked) return;
   c->armed = 1;
-  c->zero_seen = 0;
+  c->locked = 0;
   c->have_last = 0;
 }
 
 void sc_disarm(struct stepclock* c) {
   c->armed = 0;
   c->locked = 0;
-  c->zero_seen = 0;
 }
 
-int sc_feed(struct stepclock* c, int64_t now, int valid, float s, int64_t host_song, int64_t* song) {
+int sc_noclock(const struct stepclock* c) {
+  return c->scans > 0 && !c->ever_found;
+}
+
+int sc_feed(struct stepclock* c, int64_t now, int valid, float s, int64_t* step) {
   if(!valid || !isfinite(s)) {
-    c->locked = 0;                  /* the struct went away: the server's anchor again */
     c->have_last = 0;
+    if(c->locked) { c->locked = 0; c->armed = 0; c->ends++; return SC_END; }   /* the struct went away */
     return SC_NONE;
   }
   if(!c->have_last) { c->have_last = 1; c->last_s = s; c->last_change_ms = now - SC_RUN_MS; }
-  else if(s != c->last_s) { c->last_s = s; c->last_change_ms = now; }
+  else if(s != c->last_s) { c->last_s = s; c->last_change_ms = now; c->frames++; }
   if(s <= 0.5f) {                   /* between stages */
-    c->zero_seen = 1;
     if(c->locked) { c->locked = 0; c->armed = 0; c->ends++; return SC_END; }
     return SC_NONE;
   }
@@ -92,42 +90,21 @@ int sc_feed(struct stepclock* c, int64_t now, int valid, float s, int64_t host_s
     c->locked = 0; c->armed = 0; c->ends++;
     return SC_END;
   }
-  int running = now - c->last_change_ms < SC_RUN_MS;
-  if(!c->locked) {
-    if(!c->armed || !running) return SC_NONE;
-    int fresh = c->zero_seen || s < SC_FRESH_MS;
-    int agree = host_song != SC_HOST_NONE && llabs((int64_t)s - c->lead_ms - host_song) < SC_AGREE_MS;
-    if(!fresh && !agree) return SC_NONE;
+  if(!c->locked) {                  /* go came: the first running clock is this song's, whatever its value */
+    if(!c->armed || now - c->last_change_ms >= SC_RUN_MS) return SC_NONE;
     c->locked = 1; c->armed = 0; c->lock_max = s; c->locks++;
   }
   if(s > c->lock_max) c->lock_max = s;
   int64_t ext = now - c->last_change_ms;
   if(ext < 0) ext = 0;
   if(ext > SC_EXTRAP_MS) ext = SC_EXTRAP_MS;
-  *song = (int64_t)s + ext - c->lead_ms;
+  *step = (int64_t)s + ext;
   return SC_SONG;
 }
 
-void sc_command(struct stepclock* c, const char* a) {
-  while(*a == ' ') a++;
-  if(*a == '-' && (a[1] == 0 || a[1] == ' ' || a[1] == '\n')) { c->enabled = 0; sc_disarm(c); return; }
-  long lead; int off = 0, used = 0;
-  if(sscanf(a, "%ld%n", &lead, &used) != 1) return;
-  if(lead < -5000) lead = -5000;
-  if(lead > 5000) lead = 5000;
-  sscanf(a + used, " %i", &off);
-  c->enabled = 1;
-  c->lead_ms = (int32_t)lead;
-  if(off != c->off_hint) {
-    c->off_hint = (off >= 0x40 && off < SC_SNAP * 4 && !(off & 3)) ? off : 0;
-    c->off = c->off_hint;
-    c->snap_ok = 0;
-  }
-}
-
 void sc_status(const struct stepclock* c, char* out, int outlen) {
-  snprintf(out, outlen, " sc %d %d %#x %d %.0f %d", c->enabled, c->locked, (unsigned)c->off, c->nbase,
-           c->have_last ? (double)c->last_s : -1.0, (int)c->lead_ms);
+  snprintf(out, outlen, " sc %d %#x %d %.0f", c->nbase, (unsigned)c->off, c->locked,
+           c->have_last ? (double)c->last_s : -1.0);
 }
 
 /* ---- the shim side: the game's own memory ------------------------------------------- */
@@ -202,21 +179,29 @@ static void start_scan(int64_t now) {
   pthread_attr_destroy(&at);
 }
 
-int sc_poll(struct stepclock* c, int64_t now, int loaded, int64_t host_song, int64_t* song) {
-  if(!c->enabled) return SC_NONE;
+int sc_poll(struct stepclock* c, int64_t now, int want, int64_t* song) {
   if(__atomic_load_n(&found_ready, __ATOMIC_ACQUIRE)) {
     __atomic_store_n(&found_ready, 0, __ATOMIC_RELAXED);
+    float bv[SC_MAX_BASES] = {0};
+    int64_t bc[SC_MAX_BASES] = {0};
+    for(int k = 0; k < nfound; k++)           /* a struct seen before keeps its clock history */
+      for(int j = 0; j < c->nbase; j++)
+        if(found[k] == c->base[j]) { bv[k] = c->bval[j]; bc[k] = c->bchg[j]; }
     memcpy(c->base, found, sizeof(found));
+    memcpy(c->bval, bv, sizeof(bv));
+    memcpy(c->bchg, bc, sizeof(bc));
     c->nbase = nfound;
     c->off = c->off_hint;
     c->snap_ok = 0;
     c->check_ms = now;
+    c->scans++;
+    if(c->nbase) c->ever_found = 1;
     if(c->nbase) fprintf(stderr, "seqplay: the game's judge struct at %#lx (%d found), clock +%#x\n",
                          (unsigned long)c->base[0], c->nbase, c->off);
   }
-  if(!loaded && !c->locked) return SC_NONE;
+  if(!want && !c->locked) return SC_NONE;
   if(c->nbase == 0) {
-    if(scan_at == 0 || now - scan_at >= SC_RESCAN_MS) start_scan(now);
+    if(scan_at == 0 || now - scan_at >= (c->armed ? SC_RESCAN_ARMED_MS : SC_RESCAN_MS)) start_scan(now);
     return SC_NONE;
   }
   if(now - c->check_ms >= SC_CHECK_MS) {
@@ -224,9 +209,12 @@ int sc_poll(struct stepclock* c, int64_t now, int loaded, int64_t host_song, int
     int m = 0;
     for(int k = 0; k < c->nbase; k++) {
       uint8_t b[0x20];
-      if(rd(c->base[k], b, sizeof(b)) && sc_match(b)) c->base[m++] = c->base[k];
+      if(rd(c->base[k], b, sizeof(b)) && sc_match(b)) {
+        c->bval[m] = c->bval[k]; c->bchg[m] = c->bchg[k];
+        c->base[m++] = c->base[k];
+      }
     }
-    if(m == 0) { c->nbase = 0; scan_at = 0; return sc_feed(c, now, 0, 0, host_song, song); }
+    if(m == 0) { c->nbase = 0; scan_at = 0; return sc_feed(c, now, 0, 0, song); }
     c->nbase = m;
   }
   if(!c->off) {                               /* which float is the clock: the one that runs */
@@ -239,15 +227,22 @@ int sc_poll(struct stepclock* c, int64_t now, int loaded, int64_t host_song, int
       memcpy(c->snap, cur, sizeof(cur));
       c->snap_ok = ok;
       c->snap_ms = now;
-      if(c->off) fprintf(stderr, "seqplay: the game's step clock at +%#x\n", c->off);
+      if(c->off) { c->off_hint = c->off; fprintf(stderr, "seqplay: the game's step clock at +%#x\n", c->off); }
     }
     if(!c->off) return SC_NONE;
   }
-  float best = 0;
-  int ok = 0;
-  for(int k = 0; k < c->nbase; k++) {          /* the players' clocks: the one that runs is the highest */
+  /* the players' clocks: the highest of the ones that run; none runs: the one nearest the last reading
+     (a clock that paused a moment, not an old stage's struct standing at its last value) */
+  float best = 0, best_run = 0;
+  int ok = 0, run = 0;
+  for(int k = 0; k < c->nbase; k++) {
     float s;
-    if(rd(c->base[k] + c->off, &s, 4) && isfinite(s)) { if(!ok || s > best) best = s; ok = 1; }
+    if(!rd(c->base[k] + c->off, &s, 4) || !isfinite(s)) continue;
+    if(c->bchg[k] == 0 || s != c->bval[k]) { c->bchg[k] = c->bchg[k] == 0 ? now - SC_RUN_MS : now; c->bval[k] = s; }
+    if(!ok || (c->have_last ? fabsf(s - c->last_s) < fabsf(best - c->last_s) : s > best)) best = s;
+    ok = 1;
+    if(now - c->bchg[k] < SC_RUN_MS && (!run || s > best_run)) { best_run = s; run = 1; }
   }
-  return sc_feed(c, now, ok, best, host_song, song);
+  if(c->armed && !c->locked && !run && now - scan_at >= SC_RESCAN_IDLE_MS) start_scan(now);
+  return sc_feed(c, now, ok, run ? best_run : best, song);
 }
