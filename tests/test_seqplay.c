@@ -2,7 +2,7 @@
 // `sq` commands on the remote-control port (libusb/twitch.c): the 3D autoplay's
 // "follow live" mode (piu-3d-autoplay/docs/SPEC.md "Live follow").
 //
-//   gcc -std=gnu17 -Wall -I libusb -o /tmp/test_seqplay tests/test_seqplay.c libusb/seqplay.c libusb/stepclock.c libusb/twitch.c -lm -lpthread
+//   gcc -std=gnu17 -Wall -I libusb -o /tmp/test_seqplay tests/test_seqplay.c libusb/seqplay.c libusb/stepclock.c libusb/gametimer.c libusb/twitch.c -lm -lpthread
 //   /tmp/test_seqplay
 
 #include <stdio.h>
@@ -19,6 +19,7 @@
 #include "autoplay.h"
 #include "seqplay.h"
 #include "stepclock.h"
+#include "gametimer.h"
 
 // what piuio_emu.c / autoplay.c define in the real library
 unsigned char bytes_l[16];
@@ -175,7 +176,15 @@ static void logic_tests(void) {
     seq_command(&S, "e 0,10,1", 0, out, sizeof(out));
     check("sq e: a coin is dropped", S.n == 4);
     seq_command(&S, "go 118", 0, out, sizeof(out));
-    check("sq go: go, lead", S.go && S.lead_ms == 118);
+    check("sq go: go, lead (the gate's lead the same)", S.go && S.lead_ms == 118 && S.gate_lead_ms == 118);
+    seq_command(&S, "go 110 4060", 0, out, sizeof(out));
+    check("sq go <step lead> <gate lead>", S.go && S.lead_ms == 110 && S.gate_lead_ms == 4060 && S.timer_kind == 0);
+    seq_command(&S, "go 110 4060 i 1530", 0, out, sizeof(out));
+    check("sq go ... <timer kind> <timer lead>", S.go && S.gate_lead_ms == 4060 && S.timer_kind == 'i' && S.timer_lead_ms == 1530);
+    seq_command(&S, "go 110 4060 - 0", 0, out, sizeof(out));
+    check("sq go ... - (no timer)", S.go && S.timer_kind == 0);
+    seq_command(&S, "go 110 4060 x 99", 0, out, sizeof(out));
+    check("sq go ... an unknown timer kind: none", S.go && S.timer_kind == 0);
     seq_command(&S, "go 99999", 0, out, sizeof(out));
     check("sq go: lead clamped", S.lead_ms == SEQ_LEAD_MAX);
     seq_command(&S, "a 5000", 0, out, sizeof(out));
@@ -218,6 +227,7 @@ static void logic_tests(void) {
 // +0x1c regions 4, the step clock at +0x68), in this process's own .bss: the scan finds it
 static struct { float w[7]; int32_t regions; float rest[32]; } __attribute__((aligned(16))) fake_judge;
 extern int twitch_gate_wait_ms;       // twitch.c
+static volatile int32_t fake_timer;   // a gate game's song timer (int ms), in this process's .bss (gametimer.h)
 static void fake_judge_init(float P) {
     memset(&fake_judge, 0, sizeof(fake_judge));
     fake_judge.w[2] = P; fake_judge.w[3] = 41.666668f; fake_judge.w[4] = 41.666668f;
@@ -234,7 +244,7 @@ static void stepclock_tests(void) {
     check("sc_match: the judge struct", sc_match(fj));
     uint8_t bad[0x20];
     memcpy(bad, fj, 0x20); bad[0x1c] = 3;
-    check("sc_match: regions != 4 refused", !sc_match(bad));
+    check("sc_match: regions != 4 refused (NX1's clockless timing block too)", !sc_match(bad));
     memcpy(bad, fj, 0x20); { float d = 50; memcpy(bad + 0x10, &d, 4); }
     check("sc_match: another Delay refused", !sc_match(bad));
     // scan a buffer with the struct at +0x104
@@ -265,7 +275,12 @@ static void stepclock_tests(void) {
     C.scans = 1;
     check("scanned, never found: no clock (the gate starts it)", sc_noclock(&C));
     C.ever_found = 1;
-    check("found once: a clock game", !sc_noclock(&C));
+    check("found once, gone, never locked: still no clock (NX1's results screen)", sc_noclock(&C));
+    C.nbase = 1;
+    check("found and there: a clock game", !sc_noclock(&C));
+    C.nbase = 0; C.locks = 1;
+    check("locked once: a clock game", !sc_noclock(&C));
+    C.locks = 0;
     check("no go: nothing", sc_feed(&C, 1000, 1, 500, &step) == SC_NONE);
     sc_arm(&C);
     check("go, clock at 0 (stage held): nothing", sc_feed(&C, 2000, 1, 0, &step) == SC_NONE);
@@ -290,6 +305,80 @@ static void stepclock_tests(void) {
     check("struct gone while locked: the stage ended", sc_feed(&C, 30032, 0, 0, &step) == SC_END && !C.locked);
     check("struct gone, armed: nothing", (sc_arm(&C), sc_feed(&C, 30048, 0, 0, &step)) == SC_NONE);
     sc_disarm(&C);
+}
+
+// -- the game timer of the gate games (gametimer.h) ----------------------------------
+
+static struct gametimer T;
+
+static void gametimer_tests(void) {
+    // two snapshots 300 ms apart: an int ms timer that started 1 s after the release (2000), an uptime counter
+    // (ms, zero long before), a float ms timer, an int us timer, a word that moved too fast, a frame counter
+    int32_t a[8] = {0}, b[8] = {0};
+    a[0] = 700;  b[0] = 1000;           // int ms, read at 3700 / 4000: zero 3000 = release + 1000
+    a[1] = 90000; b[1] = 90300;         // uptime: zero far before the release
+    float fa = 500.0f, fb = 816.0f;     // float ms (+316 in 300: frame steps), zero 4000 - 816 = 3184
+    memcpy(&a[2], &fa, 4); memcpy(&b[2], &fb, 4);
+    a[3] = 400000; b[3] = 700000;       // int us 400 -> 700 ms
+    a[4] = 100; b[4] = 900;             // too fast
+    a[5] = 40; b[5] = 58;               // frames
+    struct gt_cand c[8];
+    int n = gt_scan_pair((uint8_t*)a, (uint8_t*)b, sizeof(a), 0x9000000, 3700, 4000, 2000, GT_I32_MS, c, 0, 8);
+    check("gt_scan_pair int ms: the stage's timer only (not the uptime, not too fast, not frames)",
+          n == 1 && c[0].addr == 0x9000000 && c[0].kind == GT_I32_MS);
+    n = gt_scan_pair((uint8_t*)a, (uint8_t*)b, sizeof(a), 0x9000000, 3700, 4000, 2000, GT_F32_MS, c, 0, 8);
+    check("gt_scan_pair float ms", n == 1 && c[0].addr == 0x9000008);
+    n = gt_scan_pair((uint8_t*)a, (uint8_t*)b, sizeof(a), 0x9000000, 3700, 4000, 2000, GT_I32_US, c, 0, 8);
+    check("gt_scan_pair int us", n == 1 && c[0].addr == 0x900000c);
+    n = gt_scan_pair((uint8_t*)a, (uint8_t*)b, sizeof(a), 0x9000000, 3700, 4000, 2000, GT_NONE, c, 0, 8);
+    check("gt_scan_pair any kind: int ms and float ms", n == 2);
+    n = gt_scan_pair((uint8_t*)a, (uint8_t*)b, sizeof(a), 0x9000000, 3700, 4000, 4000 + GT_ZERO_EARLY_MS + 1, GT_I32_MS, c, 0, 8);
+    check("gt_scan_pair: a zero before release - GT_ZERO_EARLY_MS refused", n == 0);
+    n = gt_scan_pair((uint8_t*)a, (uint8_t*)b, sizeof(a), 0x9000000, 3700, 4000, 3000 - GT_ZERO_MAX_MS - 1, GT_I32_MS, c, 0, 8);
+    check("gt_scan_pair: a zero after release + GT_ZERO_MAX_MS refused", n == 0);
+    n = gt_scan_pair((uint8_t*)a, (uint8_t*)b, sizeof(a), 0x9000000, 3700, 4000, 2000, GT_I32_MS, c, 0, 8);
+    check("gt_confirm: ran on", gt_confirm(&c[0], 1300, 4300));
+    check("gt_confirm: 5 % fast still a timer", gt_confirm(&c[0], 1315, 4300));
+    check("gt_confirm: stood still: no", !gt_confirm(&c[0], 1000, 4300));
+    check("gt_confirm: jumped: no", !gt_confirm(&c[0], 1900, 4300));
+    struct gt_cand two[2] = {c[0], c[0]};
+    two[1].addr = 0x9000100; two[1].v1 = 1100;     // zero 100 ms earlier
+    int ok2[2] = {1, 1};
+    check("gt_pick: the earliest zero", gt_pick(two, ok2, 2) == 1);
+    ok2[1] = 0;
+    check("gt_pick: only confirmed ones", gt_pick(two, ok2, 2) == 0);
+    ok2[0] = 0;
+    check("gt_pick: none", gt_pick(two, ok2, 2) == -1);
+
+    // the lock (gt_feed), as the step clock's
+    memset(&T, 0, sizeof(T));
+    int64_t ms = 0;
+    check("gt: not armed: nothing", gt_feed(&T, 1000, 1, 500, &ms) == GT_R_NONE);
+    gt_arm(&T, GT_I32_MS);
+    check("gt: armed, timer at 0: nothing", gt_feed(&T, 2000, 1, 0, &ms) == GT_R_NONE);
+    check("gt: first move: locked", gt_feed(&T, 2016, 1, 16, &ms) == GT_R_SONG && T.locked && ms == 16);
+    check("gt: extrapolated between moves", gt_feed(&T, 2026, 1, 16, &ms) == GT_R_SONG && ms == 26);
+    check("gt: extrapolation capped", gt_feed(&T, 2200, 1, 16, &ms) == GT_R_SONG && ms == 16 + GT_EXTRAP_MS);
+    check("gt: stood still GT_STALL_MS: the stage ended", gt_feed(&T, 2016 + GT_STALL_MS, 1, 16, &ms) == GT_R_END && !T.locked);
+    gt_arm(&T, GT_I32_MS);
+    gt_feed(&T, 9000, 1, 5000, &ms);
+    check("gt: late arm, running: locked at its value", gt_feed(&T, 9016, 1, 5016, &ms) == GT_R_SONG && ms == 5016);
+    check("gt: back at 0: the stage ended", gt_feed(&T, 9032, 1, 0, &ms) == GT_R_END);
+    gt_arm(&T, GT_I32_MS);
+    gt_feed(&T, 9100, 1, 300, &ms); gt_feed(&T, 9116, 1, 316, &ms);
+    check("gt: jumped back: ended", gt_feed(&T, 9132, 1, 316 + 5000, &ms) == GT_R_SONG && gt_feed(&T, 9148, 1, 20, &ms) == GT_R_END);
+    gt_arm(&T, GT_I32_MS);
+    gt_feed(&T, 9200, 1, 300, &ms); gt_feed(&T, 9216, 1, 316, &ms);
+    check("gt: unreadable while locked: ended", gt_feed(&T, 9232, 0, 0, &ms) == GT_R_END);
+    check("gt: frozen timer never locks", (gt_arm(&T, GT_I32_MS), gt_feed(&T, 9300, 1, 700, &ms)) == GT_R_NONE &&
+          gt_feed(&T, 9800, 1, 700, &ms) == GT_R_NONE);
+    int32_t w = 1234; int ok = 0;
+    check("gt_value int ms", gt_value(GT_I32_MS, (uint8_t*)&w, &ok) == 1234.0 && ok);
+    w = 1234000;
+    check("gt_value int us", gt_value(GT_I32_US, (uint8_t*)&w, &ok) == 1234.0 && ok);
+    float nanf = 0.0f / 0.0f;
+    gt_value(GT_F32_MS, (uint8_t*)&nanf, &ok);
+    check("gt_value: a NaN float is no value", !ok);
 }
 
 // -- end to end through the twitch port --------------------------------------------
@@ -426,6 +515,73 @@ static void port_tests(void) {
     twitch_gate_wait_ms = 0;
     unlink(wpath);
 
+    // the game timer (gametimer.h): an int ms counter in this process's .bss starts 400 ms after the release
+    // (5 % fast, by frames of 16 ms); the shim finds it and presses at timer = event + timer lead.  The gate
+    // lead is far off (8000): a press on the gate would come late
+    wf = fopen(wpath, "w"); fprintf(wf, "W1 %d 5000 wait D/1/2/t.NX\n", (int)getpid()); fclose(wf);
+    snprintf(line, sizeof(line), "sq c\nsq e 1600,%d,1 1660,%d,0 2000,%d,1 2060,%d,0\nsq go 120 8000 i 300\n", DR1, DR1, C1, C1);
+    ask(s, line);
+    polls(20);
+    fake_timer = 0;
+    wf = fopen(wpath, "w"); fprintf(wf, "W1 %d 5000 go D/1/2/t.NX\n", (int)getpid()); fclose(wf);
+    r0 = now_ms();
+    int t_down = -1, t_up = -1, t_c = -1;
+    while(now_ms() < r0 + 3000) {
+        long long e = now_ms() - r0 - 400;
+        fake_timer = e > 0 ? (int32_t)((e * 105 / 100) / 16 * 16) : 0;
+        polls(1);
+        if(t_down < 0 && (bytes_t[0] & (1 << DR1)) == 0) t_down = fake_timer;
+        if(t_down >= 0 && t_up < 0 && (bytes_t[0] & (1 << DR1)) != 0) t_up = fake_timer;
+        if(t_c < 0 && (bytes_t[0] & (1 << C1)) == 0) t_c = fake_timer;
+    }
+    st = ask(s, "sq ?\n");
+    printf("     game timer: DR down at %d, up at %d, C at %d (want 1900, 1960, 2300); %s", t_down, t_up, t_c, st);
+    check("game timer: found, locked, source 3", strncmp(st, "sq 4 ", 5) == 0 && strstr(st, " 1 3 ") && strstr(st, " tm i ") &&
+          strstr(st, " tm i 0x") && strstr(strstr(st, " tm i "), " 1 "));
+    check("game timer: DR pressed when the timer reached 1600 + 300", t_down >= 1900 - 16 && t_down <= 1900);
+    check("game timer: DR released at 1660 + 300", t_up >= 1960 - 16 && t_up <= 1960);
+    check("game timer: C at 2000 + 300", t_c >= 2300 - 16 && t_c <= 2300);
+    fake_timer = 0;                    // the stage is over: the timer back at 0 drops the sequence
+    polls(5);
+    st = ask(s, "sq ?\n");
+    check("game timer back at 0: the sequence dropped", strncmp(st, "sq 0 0 ", 7) == 0);
+    // the next stage: the address found is the hint, watched while the search waits, so a first note only
+    // 450 ms into the timer (full search: ~600-900 ms) is pressed on the timer (the gate lead 8000 is far off)
+    wf = fopen(wpath, "w"); fprintf(wf, "W1 %d 5500 wait D/1/2/h.NX\n", (int)getpid()); fclose(wf);
+    snprintf(line, sizeof(line), "sq c\nsq e 150,%d,1 210,%d,0\nsq go 120 8000 i 300\n", DR1, DR1);
+    ask(s, line);
+    polls(20);
+    wf = fopen(wpath, "w"); fprintf(wf, "W1 %d 5500 go D/1/2/h.NX\n", (int)getpid()); fclose(wf);
+    r0 = now_ms();
+    t_down = -1;
+    while(now_ms() < r0 + 1500) {
+        long long e = now_ms() - r0 - 300;
+        fake_timer = e > 0 ? (int32_t)((e * 105 / 100) / 16 * 16) : 0;
+        polls(1);
+        if(t_down < 0 && (bytes_t[0] & (1 << DR1)) == 0) t_down = fake_timer;
+    }
+    printf("     hint: DR down at timer %d (want 450)\n", t_down);
+    check("hint: the second stage's timer locked within ~0.3 s, the early note pressed on it", t_down >= 450 - 16 && t_down <= 450);
+    fake_timer = 0;
+    polls(5);
+    ask(s, "sq c\n");
+    // a timer kind but no timer in memory: the gate still starts the sequence (fallback)
+    wf = fopen(wpath, "w"); fprintf(wf, "W1 %d 6000 wait D/1/2/u.NX\n", (int)getpid()); fclose(wf);
+    snprintf(line, sizeof(line), "sq c\nsq e 300,%d,1 400,%d,0\nsq go 120 200 i 300\n", DR1, DR1);
+    ask(s, line);
+    polls(20);
+    wf = fopen(wpath, "w"); fprintf(wf, "W1 %d 6000 go D/1/2/u.NX\n", (int)getpid()); fclose(wf);
+    r0 = now_ms();
+    g_down = -1;
+    while(now_ms() < r0 + 800) {
+        polls(1);
+        if(g_down < 0 && (bytes_t[0] & (1 << DR1)) == 0) g_down = (int)(now_ms() - r0);
+    }
+    printf("     no timer: DR down at %d (want 500 on the gate)\n", g_down);
+    check("timer kind, no timer: the gate presses (release + 300 + gate lead 200)", g_down >= 495 && g_down <= 530);
+    ask(s, "sq c\n");
+    unlink(wpath);
+
     // a `d` press of the live pad page and the sequence add up (AND, active low)
     wf = fopen(wpath, "w"); fprintf(wf, "W1 %d 4000 go D/1/2/x.NX\n", (int)getpid()); fclose(wf);
     snprintf(line, sizeof(line), "d FFFFFFFE\nsq c\nsq e 0,%d,1 5000,%d,0\nsq go 0\n", C2, C2);
@@ -500,6 +656,7 @@ static void port_tests(void) {
 int main(void) {
     logic_tests();
     stepclock_tests();
+    gametimer_tests();
     port_tests();
     printf("%s\n", fails ? "FAILED" : "all passed");
     return fails ? 1 : 0;

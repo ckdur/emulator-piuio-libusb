@@ -15,7 +15,11 @@
  *          follows it (song = clock - lead), from the clock's value at that
  *          moment, so a go that comes after the song started (late) joins it
  *          where the game is;
- *        - no step clock in this game (the MK3 / MK5 ports, Exceed .. NX1):
+ *        - no step clock, but the game timer of sq go's kind found after the
+ *          gate's release (gametimer.h: Zero, NX1, Exceed ..): song = timer -
+ *          timer lead, locked like the step clock;
+ *        - no step clock and no timer (the MK3 ports; the MK5 ports before their
+ *          exported clock, imperfect_stage.c 2026-12-06):
  *          the song-load gate opening (menugl/gate3d.h: the game's own
  *          gate3d.wait leaves "wait"; its mtime = the moment), song =
  *          now - release - lead.  It takes over only 2 s after the release
@@ -38,10 +42,17 @@
  * Wire format on the twitch port (one command per line, twitch.c):
  *   sq c                      clear: no sequence, every press it held let go
  *   sq e <t>,<bit>,<d> ...    add events (t: song ms, may be negative; d 1 down, 0 up)
- *   sq go <lead_ms>           replay the buffer from the start of the song (above)
+ *   sq go <lead_ms> [<gate_lead_ms>]  replay the buffer from the start of the song (above); lead_ms on the
+ *                             game's step clock, gate_lead_ms (default lead_ms) when the start is the gate's
+ *                             opening (no step clock found): one go serves both, the shim alone knows which
+ *   sq go <lead> <gate lead> <kind> <timer lead>   + the game timer (gametimer.h) of the gate games:
+ *                             kind i (int32 ms), f (float ms), u (int32 us), - none; timer lead = the timer's
+ *                             value at the song's time 0 (+ the aim).  The shim searches it after the gate's
+ *                             release and, once locked, presses at song = timer - timer lead
  *   sq ?                      -> "sq <events> <next> <go> <src> <song_ms> <now_ms> <word hex> <lead>"
- *                                 + " sc <structs> <clock offset> <locked> <clock ms>" (twitch.c)
- *                              src: 0 not started, 1 gate, 2 step clock
+ *                                 + " sc <structs> <clock offset> <locked> <clock ms>"
+ *                                 + " tm <kind> <addr> <locked> <timer ms> <candidates> <zero - release> <moves/s>"
+ *                              src: 0 not started, 1 gate, 2 step clock, 3 game timer
  *
  * Rules: when the replay starts (or its time source changes) the events
  * already in the past are applied silently (state only) up to SEQ_CATCHUP_MS
@@ -79,7 +90,7 @@ struct seq_ev {
   uint8_t done;          /* applied (events may be applied out of order across panels) */
 };
 
-enum { SEQ_SRC_NONE = 0, SEQ_SRC_GATE = 1, SEQ_SRC_STEP = 2 };
+enum { SEQ_SRC_NONE = 0, SEQ_SRC_GATE = 1, SEQ_SRC_STEP = 2, SEQ_SRC_TIMER = 3 };
 
 struct seqplay {
   struct seq_ev ev[SEQ_MAX];
@@ -87,6 +98,9 @@ struct seqplay {
   int sorted;
   int go;                /* `sq go` came: replay from the song's start */
   int32_t lead_ms;
+  int32_t gate_lead_ms;  /* the lead when the gate is the time source (sq go's second number, else lead_ms) */
+  int timer_kind;        /* the game timer's kind (gametimer.h GT_*: 'i' 'f' 'u'; 0 none): sq go's third field */
+  int32_t timer_lead_ms; /* the timer's value (ms) at the song's time 0 (sq go's fourth field) */
   int src;               /* where the song time comes from (SEQ_SRC_*; twitch.c sets it) */
   int64_t t0_ms;         /* gate: CLOCK_MONOTONIC ms of the release */
   long long gate_since;  /* gate: the `since` of the wait that was released (a new one = the next stage) */

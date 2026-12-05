@@ -22,6 +22,9 @@ int sc_match(const uint8_t* p) {
   float P = f32(p + 8), I = f32(p + 0xc), D = f32(p + 0x10), M = f32(p + 0x14), X = f32(p + 0x18);
   if(i32(p + 0x1c) != 4) return 0;
   if(!(fab(D - 41.6667f) < 0.01f)) return 0;            /* Delay 2.5 frames in every game */
+  /* not NX1: its timing block (nx1 0x8070ff7, P .. MaxJudge, no regions) is a global of its own with no clock
+     near it (VM 2026-12-05: nothing within -0x40 .. +0x400 moves while a stage plays); taking it found a
+     struct with no clock, so the gate never started either */
   if(!(I > 5 && I < 100) || !(P >= 0 && P < 200)) return 0;
   if(!(fab(X - (P + 3 * I)) < 0.01f) || !(fab(M + D + X) < 0.01f)) return 0;
   return 1;
@@ -71,7 +74,9 @@ void sc_disarm(struct stepclock* c) {
 }
 
 int sc_noclock(const struct stepclock* c) {
-  return c->scans > 0 && !c->ever_found;
+  /* a struct that once matched but never locked and is gone now (NX1's results screen) does not make a clock game:
+     the next stage would never start (LIVETEST 2026-12-06); a clock that locked once does */
+  return c->scans > 0 && c->locks == 0 && (!c->ever_found || c->nbase == 0);
 }
 
 int sc_feed(struct stepclock* c, int64_t now, int valid, float s, int64_t* step) {

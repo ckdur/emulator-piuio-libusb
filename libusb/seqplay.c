@@ -10,6 +10,9 @@ void seq_clear(struct seqplay* s) {
   s->sorted = 1;
   s->go = 0;
   s->lead_ms = 0;
+  s->gate_lead_ms = 0;
+  s->timer_kind = 0;
+  s->timer_lead_ms = 0;
   s->src = SEQ_SRC_NONE;
   s->t0_ms = 0;
   s->gate_since = 0;
@@ -52,6 +55,9 @@ void seq_go(struct seqplay* s, int32_t lead_ms) {
   seq_sort(s);
   s->go = 1;
   s->lead_ms = lead_ms;
+  s->gate_lead_ms = lead_ms;
+  s->timer_kind = 0;
+  s->timer_lead_ms = 0;
   s->src = SEQ_SRC_NONE;
   s->idx = 0;
   s->held = 0;
@@ -127,10 +133,18 @@ void seq_command(struct seqplay* s, const char* a, int64_t now_ms, char* out, in
     break;
   }
   case 'g': {
-    long lead = 0;
+    long lead = 0, gate = 0, tlead = 0;
+    char kind = 0;
     if(a[1] != 'o') break;
-    sscanf(a + 2, "%ld", &lead);
-    if(s->n > 0) seq_go(s, (int32_t)lead);
+    int k = sscanf(a + 2, "%ld %ld %c %ld", &lead, &gate, &kind, &tlead);
+    if(s->n > 0) {
+      seq_go(s, (int32_t)lead);
+      if(k >= 2) s->gate_lead_ms = (int32_t)(gate > SEQ_LEAD_MAX ? SEQ_LEAD_MAX : gate < -SEQ_LEAD_MAX ? -SEQ_LEAD_MAX : gate);
+      if(k == 4 && (kind == 'i' || kind == 'f' || kind == 'u')) {
+        s->timer_kind = kind;
+        s->timer_lead_ms = (int32_t)(tlead > SEQ_LEAD_MAX ? SEQ_LEAD_MAX : tlead < -SEQ_LEAD_MAX ? -SEQ_LEAD_MAX : tlead);
+      }
+    }
     break;
   }
   case '?':

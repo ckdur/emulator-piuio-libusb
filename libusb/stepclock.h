@@ -36,8 +36,10 @@
  * 2026-12-05: nothing from the web server decides or checks the lock).
  * Locked, the step clock is the only time source; a step clock back at 0 (or
  * jumping back, or the struct gone) ends the stage: the sequence is dropped.
- * A game where no struct was ever found (sc_noclock: the MK3 / MK5 ports,
- * Exceed .. NX1) starts at the song-load gate's opening instead (seqplay.h).
+ * A game where no struct was ever found (sc_noclock: the MK3 ports, Exceed ..
+ * NX1) starts at the song-load gate's opening instead, or at its game timer
+ * (gametimer.h; seqplay.h).  The MK5 ports publish a struct of this shape
+ * since 2026-12-06 (their imperfect_stage.c: the media tick in ms at +0x68).
  *
  * The logic is pure (tests/test_seqplay.c); sc_poll() does the reads
  * (/proc/self/mem, so a stale address never faults).
@@ -100,7 +102,7 @@ void sc_disarm(struct stepclock* c);        /* the sequence was cleared */
 /* one clock reading.  valid: s was read from a checked struct.
  * -> SC_SONG (*step_ms = the clock now, extrapolated), SC_END, SC_NONE */
 int sc_feed(struct stepclock* c, int64_t now_ms, int valid, float s, int64_t* step_ms);
-/* 1: this game has no step clock (a scan finished and no struct was ever found): the gate is the start */
+/* 1: this game has no step clock (a scan finished, no struct found now and none ever locked): the gate is the start */
 int sc_noclock(const struct stepclock* c);
 
 /* the shim side: read the game's memory and feed the logic; want: a sequence is loaded (search the struct) */

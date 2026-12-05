@@ -6,6 +6,7 @@
 #include "autoplay.h"
 #include "seqplay.h"
 #include "stepclock.h"
+#include "gametimer.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -172,6 +173,7 @@ void KeyHandler_Twitch_Exit(void) {
  * IMPER-85) is the only one that may keep it on. */
 static struct seqplay seqp;          /* `sq`: the 3D autoplay's press sequence (seqplay.h) */
 static struct stepclock stepc;       /* ... timed on the game's own step clock (stepclock.h) */
+static struct gametimer gtm;         /* ... or on the song timer of a gate game (gametimer.h) */
 static long long mono_ms(void) {
   struct timespec tv;
   clock_gettime(CLOCK_MONOTONIC, &tv);
@@ -216,6 +218,7 @@ static int gate_read(long long* since, long long* at) {
 static void TwitchReleaseAll(void) {
   seq_clear(&seqp);
   sc_disarm(&stepc);
+  gt_disarm(&gtm);
   bytes_g[0] = bytes_g[1] = bytes_g[2] = bytes_g[3] = 0xFF;
   bytes_gb[0] = bytes_gb[1] = 0xFF;
   bytes_gf[0] = bytes_gf[1] = 0xFF;
@@ -420,16 +423,21 @@ int HandleBuffer(int deploy_full) {
 
         /* `sq ...`: a press sequence the shim replays by itself (seqplay.h: c, e, go, ?) */
         if(strcmp(fs, "sq") == 0) {
-          char reply[240];
+          char reply[320];
           const char* a = f2 < f ? f2 + 1 : "";
           while(*a == ' ') a++;
           seq_command(&seqp, a, mono_ms(), reply, sizeof(reply));
-          if(a[0] == 'c') sc_disarm(&stepc);
-          else if(a[0] == 'g' && seqp.go) { sc_arm(&stepc); gate_check_ms = 0; }
+          if(a[0] == 'c') { sc_disarm(&stepc); gt_disarm(&gtm); }
+          else if(a[0] == 'g' && seqp.go) {
+            sc_arm(&stepc); gate_check_ms = 0;
+            gt_disarm(&gtm); gt_arm(&gtm, seqp.timer_kind);     /* the timer is searched at the next release */
+          }
           if(a[0] == '?' && reply[0]) {          /* + the step clock's state */
             size_t l = strlen(reply);
             if(l && reply[l - 1] == '\n') reply[--l] = 0;
             sc_status(&stepc, reply + l, (int)(sizeof(reply) - l - 1));
+            l = strlen(reply);
+            gt_status(&gtm, reply + l, (int)(sizeof(reply) - l - 1));
             strcat(reply, "\n");
           }
           if(reply[0]) twitch_send(reply);
@@ -558,21 +566,38 @@ void KeyHandler_Twitch_Poll(void) {
       seqp.frames_ok = 1;                  /* the clock moves once a frame: each press / release spans a frame */
       seqp.frame = stepc.frames;
       sw = seq_step_song(&seqp, step - seqp.lead_ms, SEQ_SRC_STEP);
-    } else if(seqp.go && seqp.src != SEQ_SRC_STEP && sc_noclock(&stepc)) {
-      if(now - gate_check_ms >= (seqp.src == SEQ_SRC_GATE ? 250 : GATE_POLL_MS)) {
+    } else if(seqp.go && seqp.src != SEQ_SRC_STEP && (sc_noclock(&stepc) || seqp.src != SEQ_SRC_NONE)) {
+      /* (a source taken stays until its end: a struct-like block found later, NX1 after a failed stage,
+         must not freeze the game timer or the gate; a running step clock still wins above) */
+      if(now - gate_check_ms >= (seqp.src != SEQ_SRC_NONE ? 250 : GATE_POLL_MS)) {
         long long since = 0, at = 0;
         int g = gate_read(&since, &at);
         gate_check_ms = now;
-        if(seqp.src == SEQ_SRC_NONE && g == 2 && now - at >= twitch_gate_wait_ms) {   /* released (also before go) */
-          seqp.src = SEQ_SRC_GATE; seqp.t0_ms = at; seqp.gate_since = since;
-        } else if(seqp.src == SEQ_SRC_GATE && g == 1 && since != seqp.gate_since) {
+        if(seqp.src == SEQ_SRC_NONE && g == 2) {           /* released (also before go) */
+          if(seqp.timer_kind) gt_begin(&gtm, at, now);     /* the game timer's search starts at the release */
+          if(now - at >= twitch_gate_wait_ms) { seqp.src = SEQ_SRC_GATE; seqp.t0_ms = at; seqp.gate_since = since; }
+          else if(seqp.gate_since == 0) seqp.gate_since = since;
+        } else if(seqp.src != SEQ_SRC_NONE && g == 1 && since != seqp.gate_since) {
           seq_clear(&seqp);                                /* the next stage is held: this one is over */
         }
       }
-      seqp.frames_ok = 0;
-      if(seqp.go && seqp.src == SEQ_SRC_GATE) sw = seq_step_song(&seqp, now - seqp.t0_ms - seqp.lead_ms, SEQ_SRC_GATE);
+      if(seqp.go && seqp.timer_kind) {                     /* the game timer (gametimer.h), once found and running */
+        int64_t tms = 0;
+        int tr = gt_poll(&gtm, now, &tms);
+        if(tr == GT_R_END) seq_clear(&seqp);
+        else if(tr == GT_R_SONG) {
+          seqp.src = SEQ_SRC_TIMER;
+          seqp.frames_ok = gtm.moves_1s > 0 && gtm.moves_1s <= 90;   /* a frame timer: each change spans frames */
+          seqp.frame = gtm.moves;
+          sw = seq_step_song(&seqp, tms - seqp.timer_lead_ms, SEQ_SRC_TIMER);
+        }
+      }
+      if(seqp.go && seqp.src == SEQ_SRC_GATE) {
+        seqp.frames_ok = 0;
+        sw = seq_step_song(&seqp, now - seqp.t0_ms - seqp.gate_lead_ms, SEQ_SRC_GATE);
+      }
     }
-    if(seqp.n == 0) sc_disarm(&stepc);
+    if(seqp.n == 0) { sc_disarm(&stepc); gt_disarm(&gtm); }
     if(sw != 0xFFFFFFFFu)
       for(int k = 0; k < 4; k++) bytes_t[k] &= (unsigned char)(sw >> (8 * k));
   }
