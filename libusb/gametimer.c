@@ -38,6 +38,13 @@ static int rate_ok(double dv, double dt, double tol) {
   return r > 1.0 - tol && r < 1.0 + tol;
 }
 
+int gt_sig_ok(const uint8_t* w, size_t before) {
+  int32_t d, p, c;
+  if(before < 8) return 0;
+  memcpy(&d, w - 8, 4); memcpy(&p, w - 4, 4); memcpy(&c, w, 4);
+  return c > 0 && p == c && d >= 1 && d <= GT_SIG_MAX_DELTA;
+}
+
 int gt_scan_pair(const uint8_t* a, const uint8_t* b, size_t len, uintptr_t addr, int64_t ta, int64_t tb,
                  int64_t release, int kind, struct gt_cand* out, int n, int max) {
   static const int any[] = {GT_I32_MS, GT_F32_MS};
@@ -56,6 +63,7 @@ int gt_scan_pair(const uint8_t* a, const uint8_t* b, size_t len, uintptr_t addr,
       double zero = (double)tb - vb;
       if(zero < (double)(release - GT_ZERO_EARLY_MS) || zero > (double)(release + GT_ZERO_MAX_MS)) continue;
       out[n].addr = addr + j; out[n].kind = k; out[n].v0 = va; out[n].v1 = vb; out[n].t0 = ta; out[n].t1 = tb;
+      out[n].sig = k == GT_I32_MS && gt_sig_ok(b + j, j);
       n++;
       break;
     }
@@ -313,6 +321,17 @@ static void* gt_thread(void* arg) {
     have = 1;
     if(nc == 0) continue;
     seen = nc;
+    {                                             /* the Exceed frame-clock signature: one interval is proof enough, no confirming wait */
+      int nsig = 0;
+      for(int i = 0; i < nc; i++) { okc[i] = cand[i].sig; nsig += okc[i]; }
+      int bs = nsig ? gt_pick(cand, okc, nc) : -1;
+      if(bs >= 0) {
+        addr = cand[bs].addr; kind = cand[bs].kind; zero = cand[bs].t1 - (int64_t)cand[bs].v1;
+        fprintf(stderr, "seqplay: game timer at %#lx (%c) by its signature, zero release%+lld ms, %d of %d candidates\n",
+                (unsigned long)addr, (char)kind, (long long)(zero - job.release), nsig, nc);
+        break;
+      }
+    }
     {                                             /* confirm over a second interval (the hint may win meanwhile) */
       struct gt_cand hc;
       if(hint_wait(gt_mono() + GT_ROUND_MS, &job, &hc)) {

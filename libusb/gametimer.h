@@ -71,6 +71,7 @@ struct gt_cand {
   int kind;
   double v0, v1;          /* values (ms) at the two reads */
   int64_t t0, t1;         /* CLOCK_MONOTONIC ms of the reads */
+  int sig;                /* 1: the word has the frame-clock signature (gt_sig_ok): delta, copy, clock */
 };
 
 struct gametimer {
@@ -100,6 +101,13 @@ double gt_value(int kind, const uint8_t* p, int* ok);
  * to b (read at tb), with its implied zero in the window -> out[n..max), returns the new n */
 int gt_scan_pair(const uint8_t* a, const uint8_t* b, size_t len, uintptr_t addr, int64_t ta, int64_t tb,
                  int64_t release_ms, int kind, struct gt_cand* out, int n, int max);
+/* The signature of the Exceed / Exceed Mini / Exceed 2 judge clock (SHEET_exceed_mini.md 1, 0x80568b4 .. 0x80568c8 in the mini): once a frame the
+ * game stores `cur` at CPlay+0x3c888, then `prev := cur` at +0x3c884 and `delta := cur - old prev` at +0x3c880, so three int32 in a row read
+ * {delta, cur, cur} with delta the last frame's step (1 .. GT_SIG_MAX_DELTA ms).  w points at the clock word (the third), `before` = how many bytes
+ * of its own region precede it (a snapshot's edge).  One snapshot is enough to tell it from any other counter, so a lock needs no confirming interval. */
+#define GT_SIG_MAX_DELTA 100
+int gt_sig_ok(const uint8_t* w, size_t before);
+
 /* a candidate read again (v2 at t2): still a timer over both intervals? */
 int gt_confirm(const struct gt_cand* c, double v2, int64_t t2);
 /* the winner of the confirmed ones: the earliest implied zero (-1: none) */

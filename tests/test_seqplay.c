@@ -337,6 +337,18 @@ static void gametimer_tests(void) {
     n = gt_scan_pair((uint8_t*)a, (uint8_t*)b, sizeof(a), 0x9000000, 3700, 4000, 3000 - GT_ZERO_MAX_MS - 1, GT_I32_MS, c, 0, 8);
     check("gt_scan_pair: a zero after release + GT_ZERO_MAX_MS refused", n == 0);
     n = gt_scan_pair((uint8_t*)a, (uint8_t*)b, sizeof(a), 0x9000000, 3700, 4000, 2000, GT_I32_MS, c, 0, 8);
+    {   // the Exceed frame clock: {delta, prev copy, cur} in a row (SHEET_exceed_mini.md 1); a lone counter has no signature
+      static int32_t sa[8], sb[8];
+      sa[0] = 17; sa[1] = 700; sa[2] = 700;   sa[3] = 40;  sa[4] = 41; sa[5] = 42;  sa[6] = 5; sa[7] = 6;
+      sb[0] = 16; sb[1] = 1000; sb[2] = 1000; sb[3] = 40;  sb[4] = 41; sb[5] = 43;  sb[6] = 5; sb[7] = 7;
+      struct gt_cand sc[8];
+      int m = gt_scan_pair((uint8_t*)sa, (uint8_t*)sb, sizeof(sa), 0x9100000, 3700, 4000, 2000, GT_I32_MS, sc, 0, 8);
+      check("gt_scan_pair: the {delta, copy, cur} clock carries the signature", m >= 1 && sc[m - 1].addr == 0x9100008 + 0 && sc[m - 1].sig == 1);
+      check("gt_sig_ok: cur needs delta 1..100 and an equal copy right below", gt_sig_ok((uint8_t*)&sb[2], 8) && !gt_sig_ok((uint8_t*)&sb[5], 20) &&
+            !gt_sig_ok((uint8_t*)&sb[2], 4) && !gt_sig_ok((uint8_t*)&sb[7], 28));
+      sb[0] = 0;
+      check("gt_sig_ok: a zero delta is no frame clock", !gt_sig_ok((uint8_t*)&sb[2], 8));
+    }
     check("gt_confirm: ran on", gt_confirm(&c[0], 1300, 4300));
     check("gt_confirm: 5 % fast still a timer", gt_confirm(&c[0], 1315, 4300));
     check("gt_confirm: stood still: no", !gt_confirm(&c[0], 1000, 4300));
