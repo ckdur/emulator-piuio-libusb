@@ -90,6 +90,7 @@ struct gametimer {
   double lock_max;
   uint32_t moves;         /* timer moves since the lock (frames) */
   uint32_t moves_1s;      /* moves in the last second (a frame timer: <= ~70) */
+  uint32_t jump_log;      /* clock-jump lines printed since the search began (diagnostic, max 8) */
   int64_t rate_t;
   uint32_t rate_n;
   int locks, ends, searches, found;

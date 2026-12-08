@@ -88,7 +88,7 @@ int gt_pick(const struct gt_cand* c, const int* ok, int n) {
 void gt_reset(struct gametimer* g) {
   g->addr = 0; g->akind = 0; g->zero_ms = 0; g->ncand = 0;
   g->locked = 0; g->have_last = 0; g->lock_max = 0; g->moves = 0;
-  g->moves_1s = 0; g->rate_t = 0; g->rate_n = 0;
+  g->moves_1s = 0; g->rate_t = 0; g->rate_n = 0; g->jump_log = 0;
 }
 
 void gt_arm(struct gametimer* g, int kind) {
@@ -106,6 +106,13 @@ int gt_feed(struct gametimer* g, int64_t now, int valid, double v, int64_t* ms) 
   }
   if(!g->have_last) { g->have_last = 1; g->last_v = v; g->last_change_ms = now - GT_RUN_MS; }
   else if(v != g->last_v) {
+    /* diagnostics (IMPER cold first stage): a locked clock that jumped between two reads = the game stalled (a frame
+     * longer than the judge window cannot be pressed in time); at most 8 lines per lock, stderr only */
+    if(g->locked && g->moves > 60 && (v - g->last_v > 80.0 || v < g->last_v) && g->jump_log < 8) {
+      g->jump_log++;
+      fprintf(stderr, "seqplay: timer jump %+.0f ms (%.0f -> %.0f) after %lld ms without a change\n", v - g->last_v,
+              g->last_v, v, (long long)(now - g->last_change_ms));
+    }
     g->last_v = v; g->last_change_ms = now; g->moves++; g->rate_n++;
   }
   if(g->rate_t == 0 || now - g->rate_t >= 1000) { g->moves_1s = g->rate_n; g->rate_n = 0; g->rate_t = now; }
