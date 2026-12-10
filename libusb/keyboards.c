@@ -357,11 +357,24 @@ static void poll_profile_keys_only(void) {
   for(int i = 0; i < n; i++) profile_keys_send(l[i]);
 }
 
+/* The files are the input, not the X connection: /proc/bus/input/devices (else
+ * by-path) gives the keyboards and EVIOCGKEY their state, so a process that
+ * never sees an X event (the importer inside glconsole) still reads the pads.
+ * A scan that found nothing is retried: a keyboard can appear late, and the
+ * by-path fallback does not exist where udev does not run. */
+static time_t keyboards_next_scan = 0;
 void poll_keyboards(void) {
   int f9_held = 0, f10_held = 0;
   unsigned char keyb_in_p[4] = {0xFF, 0xFF, 0xFF, 0xFF};
   unsigned char keyb_in_pb[2] = {0xFF, 0xFF};
   unsigned char keyb_in_pf[2] = {0xFF, 0xFF};
+  if(!profile_keys_only && nKeyboards == 0) {
+    time_t now = time(NULL);
+    if(now >= keyboards_next_scan) {
+      keyboards_next_scan = now + 2;
+      scan_keyboards(0);
+    }
+  }
   if(profile_keys_only) {
     // the keyboard is no PIUIO here: bytes_p / bytes_pb / bytes_pf stay
     // "nothing pressed" (bytes_b & co. too: XNextEventEMU is off)
