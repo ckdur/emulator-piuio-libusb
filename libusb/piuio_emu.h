@@ -62,6 +62,7 @@ void libusb_piuio_report_menu(void);
 #define WITH_PIULXIO_2 0x10
 #define EMU_PROPAGATE 0x20
 #define EMU_SWAP_TEST_SERVICE 0x40  // the game reads TEST as SERVICE and SERVICE as TEST
+#define EMU_NO_FRONT_PANEL 0x80     // the LXIO has no front panel fitted (piuio_pad_emu)
 
 //#define DEBUG
 #ifdef DEBUG

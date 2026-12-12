@@ -445,6 +445,19 @@ static void init_piuio_emu(void) {
         }
     }
 
+    // The machine has no front buttons, even with an LXIO (the menu's
+    // "Front Buttons: None"): a game that asks for _PIUIOEMU_EMU_PIUIO_BUTTON
+    // gets its buttons from the pads anyway (piuio_pad_emu).
+    if ((val = getenv("_PIUIOEMU_NO_FRONT_PANEL"))) {
+        r = strtol(val, NULL, 10);
+        if(r) {
+            piuioemu_mode |= EMU_NO_FRONT_PANEL;
+        }
+        else {
+            piuioemu_mode &= ~EMU_NO_FRONT_PANEL;
+        }
+    }
+
     // What the game reads as TEST is the SERVICE button and the other way
     // round (Infinity, whose original swaps them: IMPER-115). The 5 second
     // TEST hold that ends a game stays on the TEST button.
@@ -497,7 +510,8 @@ static void piuioemu_mix(uint8_t lx[16], uint8_t board[2]) {
     uint8_t l[16], b[2];
     piuioemu_sources(&s);
     piuio_mix_lx(&s, l);
-    piuio_mix_board(&s, piuio_pad_emu(piuioemu_mode & EMU_PIUIO_BUTTON, is_piuiob, is_lxio), b);
+    piuio_mix_board(&s, piuio_pad_emu(piuioemu_mode & EMU_PIUIO_BUTTON, is_piuiob, is_lxio,
+                                       piuioemu_mode & EMU_NO_FRONT_PANEL), b);
     memcpy(bytes_f, l, 16);
     memcpy(bytes_fb, b, 2);
     if(lx) memcpy(lx, l, 16);

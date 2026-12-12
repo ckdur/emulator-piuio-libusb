@@ -145,9 +145,16 @@ static inline void piuio_mix_board(const struct piuio_sources *s, int pad_emu, u
 // only) lets the pads press the buttons, for machines that have no front
 // buttons at all. A machine with a real button board or a real LXIO has
 // them, and its pads stay pads (IMPER-114).
-static inline int piuio_pad_emu(int emu_requested, int real_board, int real_lxio)
+//
+// An LXIO whose front panel is not fitted (a custom cabinet) cannot be told
+// from one whose buttons are just not pressed: both read FF. The operator
+// says so instead (the menu's "Front Buttons: None" setting, passed to every
+// game as _PIUIOEMU_NO_FRONT_PANEL=1), and then the LXIO no longer counts as
+// front buttons. A real button board always does: it is the front panel.
+static inline int piuio_pad_emu(int emu_requested, int real_board, int real_lxio,
+                                int no_front_panel)
 {
-    return emu_requested && !real_board && !real_lxio;
+    return emu_requested && !real_board && (!real_lxio || no_front_panel);
 }
 
 // A failed read of a real IO must not look like a press: a zeroed buffer is

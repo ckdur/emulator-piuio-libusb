@@ -568,6 +568,67 @@ static int t_je_real_lxio(void) {
     return fails;
 }
 
+// Prime JE, real LXIO without its front panel (_PIUIOEMU_NO_FRONT_PANEL=1, the
+// menu's "Front Buttons: None"): the pads press the board buttons, as with no IO
+static int t_je_lxio_no_front(void) {
+    setenv("_PIUIOEMU_EMU_PIUIO_BUTTON", "1", 1);
+    setenv("_PIUIOEMU_NO_FRONT_PANEL", "1", 1);
+    plug(0, 0, 1);
+    start();
+    libusb_device_handle *io = game_open(PIUIO_VENDOR_ID, PIUIO_PRODUCT_ID);
+    libusb_device_handle *bb = game_open(PIUIOBUTTON_VENDOR_ID, PIUIOBUTTON_PRODUCT_ID);
+    check("JE finds PIUIO and button board on an LXIO machine", io != NULL && bb != NULL);
+    if(!io || !bb) return fails;
+
+    check("nothing pressed", game_board(bb) == 0xFF);
+    const struct { uint8_t pad; uint8_t board; const char *what; } m[] = {
+        {0xFE, 0xFE, "UL (red) -> red"}, {0xFD, 0xFE, "UR (red) -> red"},
+        {0xFB, 0xF7, "centre -> green"}, {0xF7, 0xFD, "DL (blue) -> left"},
+        {0xEF, 0xFB, "DR (blue) -> right"},
+    };
+    int ok1 = 1, ok2 = 1, ok3 = 1;
+    for(unsigned i = 0; i < sizeof(m) / sizeof(m[0]); i++) {
+        for(int sensor = 0; sensor < 4; sensor++) {
+            sim_lx[sensor] = m[i].pad; step();
+            if(game_board(bb) != m[i].board) { ok1 = 0; printf("     P1 %s sensor %d: got %02X\n", m[i].what, sensor, game_board(bb)); }
+            sim_lx[sensor] = 0xFF;
+            sim_lx[4 + sensor] = m[i].pad; step();
+            if(game_board(bb) != (uint8_t)((m[i].board << 4) | 0x0F)) { ok2 = 0; printf("     P2 %s sensor %d: got %02X\n", m[i].what, sensor, game_board(bb)); }
+            sim_lx[4 + sensor] = 0xFF;
+        }
+    }
+    check("LXIO pads P1 press JE's board buttons, from any sensor", ok1);
+    check("LXIO pads P2 press JE's board buttons, from any sensor", ok2);
+
+    uint8_t pads[8];
+    sim_lx[0] = 0xFE; step();
+    game_piuio_all(io, pads, NULL);
+    check("the pads still reach JE as pads too", pads[0] == 0xFE && game_board(bb) == 0xFE);
+    sim_lx[0] = 0xFF; step();
+    check("released", game_board(bb) == 0xFF);
+
+    sim_lx[10] = 0xFB; step();
+    if(game_board(bb) != 0xF7) ok3 = 0;
+    sim_lx[10] = 0xFF; step();
+    check("an LXIO front button, if one is wired after all, still works", ok3);
+    release_all();
+    return fails;
+}
+
+// A game without _PIUIOEMU_EMU_PIUIO_BUTTON on a "Front Buttons: None" LXIO:
+// nothing changes (only Prime JE asks for the pads as buttons)
+static int t_lx_no_front_other_game(void) {
+    setenv("_PIUIOEMU_NO_FRONT_PANEL", "1", 1);
+    plug(0, 0, 1);
+    start();
+    libusb_device_handle *bb = game_open(PIUIOBUTTON_VENDOR_ID, PIUIOBUTTON_PRODUCT_ID);
+    if(!bb) { check("game finds the button board", 0); return fails; }
+    sim_lx[0] = 0xE0; sim_lx[4] = 0xE0; step();
+    check("pads do not press the buttons without the JE option", game_board(bb) == 0xFF);
+    release_all();
+    return fails;
+}
+
 // Prime JE, no IO: keyboard / network pads press the buttons
 static int t_je_keyboard(void) {
     setenv("_PIUIOEMU_EMU_PIUIO_BUTTON", "1", 1);
@@ -802,6 +863,7 @@ static int run(const char *name, int (*fn)(void)) {
         unsetenv("_PIUIOEMU_EMU_PIUIO_BUTTON");
         unsetenv("_PIUIOEMU_PROPAGATE");
         unsetenv("_PIUIOEMU_SWAP_TEST_SERVICE");
+        unsetenv("_PIUIOEMU_NO_FRONT_PANEL");
         int f = fn();
         fflush(stdout);
         _exit(f > 250 ? 250 : f);
@@ -821,6 +883,8 @@ int main(void) {
     f += run("button-board game + real LXIO", t_board_from_lx);
     f += run("IMPER-114: Prime JE + real PIUIO and button board", t_je_real_board);
     f += run("IMPER-114: Prime JE + real LXIO", t_je_real_lxio);
+    f += run("Prime JE + real LXIO, Front Buttons: None", t_je_lxio_no_front);
+    f += run("other game + real LXIO, Front Buttons: None", t_lx_no_front_other_game);
     f += run("IMPER-114: Prime JE, keyboard only", t_je_keyboard);
     f += run("IMPER-114: Prime JE + real PIUIO, no board", t_je_pads_only);
     f += run("button-board game without the pad option", t_prime_no_emu);
