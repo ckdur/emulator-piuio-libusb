@@ -1040,9 +1040,16 @@ void check_autoplay(void) {
         int matched = memcheck(con->name) == 0 && memcheck(con->ver) == 0 &&
             strcmp(con->name, con->cmp_name) == 0 &&
             memcmp(con->ver, con->cmp_ver, strlen(con->cmp_ver)) == 0;
+        int exact = matched;
         if(!matched)
             matched = autoplay_match_in_image(img, con);
-        if(matched && !autoplay_code_ok(con)) {
+        // Versions 2 and 3 call the game's ProcManager::GetProc at the table's address.  That
+        // address belongs to the build whose strings sit at the table's addresses; a build
+        // found only by searching the image is another build, and calling into the middle of
+        // one of its functions crashes it (Exceed Ver.040408 carries "PUMP IT UP - THE EXCEED"
+        // and "(BUILD:%d)", so it matched the Exceed Mini entry and died at 0x805e7c4).
+        if(matched && (!autoplay_code_ok(con) ||
+                       (!exact && (con->version == 2 || con->version == 3)))) {
             // identified, but this is not the layout the table knows: name
             // and version only, nothing to poke (auto_available stays 0)
             static struct autoplay_construct id_only;
@@ -1050,6 +1057,7 @@ void check_autoplay(void) {
             id_only = *con;
             id_only.demo_var = NULL;
             id_only.p1_a = id_only.p2_a = NULL;
+            id_only.procmanager_GetProc = NULL;
             con = &id_only;
         }
         if(matched) {
@@ -1067,14 +1075,18 @@ void API_EXPORTED report_autoplay(struct autoplay_construct* con) {
     PRINTF("Detected for %s (%s)\n", con->cmp_name, con->cmp_ver);
     if(con->version == 2) {
         procmanager_GetProc func = con->procmanager_GetProc;
-        void* pt = (void*)((int)func(con->proc_manager, "PLAY") + (int)con->proc_to_manager_offset);
-        PRINTF("Function returned: %p\n", pt);
-        player1_auto = (void*)((char*)pt + (int)con->p1_a);
-        player2_auto = (void*)((char*)pt + (int)con->p2_a);
+        if(func != NULL) {   // NULL: id-only match (check_autoplay), nothing to call
+            void* pt = (void*)((int)func(con->proc_manager, "PLAY") + (int)con->proc_to_manager_offset);
+            PRINTF("Function returned: %p\n", pt);
+            player1_auto = (void*)((char*)pt + (int)con->p1_a);
+            player2_auto = (void*)((char*)pt + (int)con->p2_a);
+        }
     }
     else if(con->version == 3){
-        try_get_version_3(con);
-        skip_mem = 1;
+        if(con->procmanager_GetProc != NULL) {
+            try_get_version_3(con);
+            skip_mem = 1;
+        }
     }
     else if(con->version == 6) {
         // Infinity: the GAMESTATE pointer (.bss, always mapped) stands in for the flags
