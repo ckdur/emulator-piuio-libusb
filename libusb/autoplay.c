@@ -832,9 +832,12 @@ struct autoplay_construct all_contstructs[] = {
         .p2_a = (void*)0x96dabe8,
         .demo_set = (void*)0x80dbd1a,
     },
-    // PIU PRO2 (only for identification)
+    // PIU PRO 2 r14 (StepMania 4 engine): version 6 as Infinity, the controller PlayerState::m_PlayerController
+    // (+0x640, 1 = autoplay) of GAMESTATE (*0x0865c7c0)->m_pPlayerState[pn] (+0x324 + 4*pn). Found by static analysis
+    // 2026-12-18: DebugLineAutoplay::DoAndLog (0x8063160) reads and writes [ps+0x640] and the pref global 0x856548c
+    // (GamePreferences::m_AutoPlay), the stage load copies the pref over it, hence the rewrite on every poll.
     {
-        .version = 0,
+        .version = 6,
         .cmp_name = "It Up Pro 2",
         .cmp_ver = "It Up Pro 2 1",
         .name = (void*)(0x84e3faf + 5),
@@ -842,10 +845,12 @@ struct autoplay_construct all_contstructs[] = {
         .demo_var = (void*)0,
         .p1_a = (void*)0,
         .p2_a = (void*)0,
+        .sm_gs = 0x865c7c0, .sm_ps = 0x324, .sm_ctl = 0x640,
     },
-    // Pump Jump (only for identification)
+    // Pump Jump 1.0 (StepMania 4 engine): as PRO 2, GAMESTATE *0x0868afac, m_pPlayerState +0x318, controller +0x60c
+    // (DebugLineAutoplay::DoAndLog 0x8063330, pref global 0x8593c0c).
     {
-        .version = 0,
+        .version = 6,
         .cmp_name = "It Up Jump",
         .cmp_ver = "It Up Jump 1.0",
         .name = (void*)(0x8512f05 + 5),
@@ -853,6 +858,7 @@ struct autoplay_construct all_contstructs[] = {
         .demo_var = (void*)0,
         .p1_a = (void*)0,
         .p2_a = (void*)0,
+        .sm_gs = 0x868afac, .sm_ps = 0x318, .sm_ctl = 0x60c,
     },
     // PIU Infinity 1.10.0 (StepMania 5 engine): version 6, the per-player controller
     // PlayerState::m_PlayerController (+0x8c4, 1 = autoplay) of
@@ -1090,7 +1096,7 @@ void API_EXPORTED report_autoplay(struct autoplay_construct* con) {
     }
     else if(con->version == 6) {
         // Infinity: the GAMESTATE pointer (.bss, always mapped) stands in for the flags
-        player1_auto = player2_auto = (unsigned int*)INF_GAMESTATE;
+        player1_auto = player2_auto = (unsigned int*)(con->sm_gs ? con->sm_gs : INF_GAMESTATE);
         skip_mem = 1;
     }
     else {
@@ -1198,11 +1204,13 @@ static void infinity_scoring(int on) {
 }
 
 static void infinity_set(int side, int on) {
-    uintptr_t gs = *(volatile uint32_t*)(uintptr_t)INF_GAMESTATE;
+    const struct autoplay_construct* con = auto_chosen;
+    uintptr_t gsa = con && con->sm_gs ? con->sm_gs : INF_GAMESTATE;
+    uintptr_t gs = *(volatile uint32_t*)gsa;
     if(gs == 0) return;                                   // the game state is not made yet
-    uintptr_t ps = *(volatile uint32_t*)(gs + INF_PLAYERSTATE + 4u * (unsigned)side);
+    uintptr_t ps = *(volatile uint32_t*)(gs + (con && con->sm_gs ? con->sm_ps : INF_PLAYERSTATE) + 4u * (unsigned)side);
     if(ps == 0) return;
-    volatile int* pc = (volatile int*)(ps + INF_CONTROLLER);
+    volatile int* pc = (volatile int*)(ps + (con && con->sm_gs ? con->sm_ctl : INF_CONTROLLER));
     if(on) { if(*pc != 1) *pc = 1; }
     else if(*pc == 1) *pc = 0;                            // only our own autoplay goes back to human
 }
@@ -1216,7 +1224,7 @@ void update_autoplay (void) {
     if(auto_version == 6) {
         // rewritten on every poll while on: each stage load copies the preference over it
         if(auto_1 != -1 || auto_2 != -1 || auto_was_on) {
-            infinity_scoring(auto_1 != -1 || auto_2 != -1);
+            if(!con->sm_gs) infinity_scoring(auto_1 != -1 || auto_2 != -1);   // Infinity only
             infinity_set(0, auto_1 != -1);
             infinity_set(1, auto_2 != -1);
         }

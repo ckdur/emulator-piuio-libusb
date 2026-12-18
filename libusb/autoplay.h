@@ -43,6 +43,9 @@ struct autoplay_construct {
   // When set, the construct is used only if these bytes are there exactly, so
   // a build whose strings match but whose layout differs is never poked.
   unsigned char* demo_set;
+  // Version 6 (m_PlayerController written through GAMESTATE): the GAMESTATE pointer's address, the offset of
+  // m_pPlayerState[0] in it and of m_PlayerController in the PlayerState; all 0 = the Infinity 1.10.0 numbers
+  unsigned int sm_gs, sm_ps, sm_ctl;
 };
 
 // The 27 bytes check_autoplay expects at con->demo_set (see above).
