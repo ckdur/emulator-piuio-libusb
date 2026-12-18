@@ -79,25 +79,33 @@ int sc_noclock(const struct stepclock* c) {
   return c->scans > 0 && c->locks == 0 && (!c->ever_found || c->nbase == 0);
 }
 
+/* the lock ends: a stage is over (SC_END, its sequence goes).  A lock that lasts less than SC_TRANSIENT_MS was not a stage
+ * (Infinity: VM 2026-12-19, the music position shows a few readings of its own between the song select's sample and the
+ * stage's start, then 0): the shim goes back to waiting for the stage's clock with the sequence kept */
+static int sc_unlock(struct stepclock* c, int64_t now) {
+  c->locked = 0;
+  if(c->sm && now - c->lock_at < SC_TRANSIENT_MS) { c->armed = 1; return SC_NONE; }
+  c->armed = 0; c->ends++;
+  return SC_END;
+}
+
 int sc_feed(struct stepclock* c, int64_t now, int valid, float s, int64_t* step) {
   if(!valid || !isfinite(s)) {
     c->have_last = 0;
-    if(c->locked) { c->locked = 0; c->armed = 0; c->ends++; return SC_END; }   /* the struct went away */
+    if(c->locked) return sc_unlock(c, now);   /* the struct went away */
     return SC_NONE;
   }
   if(!c->have_last) { c->have_last = 1; c->last_s = s; c->last_change_ms = now - SC_RUN_MS; }
   else if(s != c->last_s) { c->last_s = s; c->last_change_ms = now; c->frames++; }
   if(s <= 0.5f) {                   /* between stages */
-    if(c->locked) { c->locked = 0; c->armed = 0; c->ends++; return SC_END; }
+    if(c->locked) return sc_unlock(c, now);
     return SC_NONE;
   }
-  if(c->locked && s < c->lock_max - 1000.0f) {   /* jumped back: another stage */
-    c->locked = 0; c->armed = 0; c->ends++;
-    return SC_END;
-  }
+  if(c->locked && s < c->lock_max - 1000.0f)    /* jumped back: another stage */
+    return sc_unlock(c, now);
   if(!c->locked) {                  /* go came: the first running clock is this song's, whatever its value */
     if(!c->armed || now - c->last_change_ms >= SC_RUN_MS) return SC_NONE;
-    c->locked = 1; c->armed = 0; c->lock_max = s; c->locks++;
+    c->locked = 1; c->armed = 0; c->lock_max = s; c->locks++; c->lock_at = now;
   }
   if(s > c->lock_max) c->lock_max = s;
   int64_t ext = now - c->last_change_ms;
@@ -184,7 +192,77 @@ static void start_scan(int64_t now) {
   pthread_attr_destroy(&at);
 }
 
+/* ---- the StepMania-4 games (original PRO 2 R14 and Pump Jump 1.0 executables) ------------
+ * No judge struct: the clock is GameState::m_fMusicSeconds, the music position in SECONDS that
+ * GameState::UpdateSongPosition stores once a frame (PRO 2 0x83d7d60 stores it at GS+0x15c, Jump
+ * 0x83fea20 at GS+0x150; the same function writes the beat at the next float, which the Lua
+ * GetSongBeat reads: PRO 2 GS+0x160, Jump GS+0x154).  GS is the pointer in the .bss global
+ * GAMESTATE (ET_EXEC: fixed addresses).  The executables are found by the code bytes of the Lua
+ * getter GetCurrentSong, as menugl/smlive.h does.  The value is negative before the music starts,
+ * so it is given to the step-clock logic as ms + SC_SM_BIAS_MS (never <= 0.5, which means "between
+ * stages" there), and the bias comes off again: the song time is the music position in ms, the same
+ * unit as the NX games' step clock (live3d.py STEP_C_MS: the page's chart is the row time - 100 ms). */
+#define SC_SM_BIAS_MS 100000.0f
+#define SC_SM_START_MAX_S 5.0f      /* a stage's music is first seen at most this far into the song */
+static const struct sc_sm_build {
+  uint32_t probe; uint8_t code[17]; uint32_t gamestate, music_seconds;
+} sc_sm_builds[3] = {
+  { 0x83dfeb0u, { 0x83, 0xec, 0x0c, 0x8b, 0x4c, 0x24, 0x10, 0x8b, 0x54, 0x24, 0x14, 0x81, 0xc1, 0x28, 0x01, 0x00, 0x00 },
+    0x865c7c0u, 0x15c },                                          /* PRO 2 R14 */
+  { 0x8406730u, { 0x83, 0xec, 0x0c, 0x8b, 0x4c, 0x24, 0x10, 0x8b, 0x54, 0x24, 0x14, 0x81, 0xc1, 0x1c, 0x01, 0x00, 0x00 },
+    0x868afacu, 0x150 },                                          /* Pump Jump 1.0 */
+  /* Infinity 1.10.0 (StepMania 5): GAMESTATE m_Position (SongPosition) is at +0x188, its m_fMusicSeconds is the
+   * first member (the Lua getter GetMusicSeconds pushes *(float*)p, GetSongBeat p+4: 0x8382c50 / 0x8382c20).  The
+   * probe is the code of the binding that returns &GAMESTATE->m_Position (0x84c8a80: add eax,0x188; call). */
+  { 0x84c8a8du, { 0x8b, 0x45, 0x08, 0x05, 0x88, 0x01, 0x00, 0x00, 0x89, 0x04, 0x24, 0xe8, 0xd3, 0x9d, 0xeb, 0xff, 0xb8 },
+    0x86f59b0u, 0x188 },                                          /* Infinity 1.10.0 */
+};
+static const struct sc_sm_build* sm_b;
+static int sm_state;                           /* 0 not looked, 1 not an SM game, 2 SM game */
+
+static int sm_detect(void) {
+  if(sm_state) return sm_state == 2;
+  sm_state = 1;
+  if(sizeof(void*) != 4) return 0;
+  for(int i = 0; i < 3; i++) {
+    uint8_t x[17];
+    if(rd(sc_sm_builds[i].probe, x, sizeof(x)) && memcmp(x, sc_sm_builds[i].code, sizeof(x)) == 0) {
+      sm_b = &sc_sm_builds[i];
+      sm_state = 2;
+      fprintf(stderr, "seqplay: StepMania game, the step clock is GAMESTATE+%#x (music seconds)\n", (unsigned)sm_b->music_seconds);
+      return 1;
+    }
+  }
+  return 0;
+}
+
+/* the music position in ms (+ bias) from the seconds value; 1 when it can be used */
+int sc_sm_value(float seconds, float* ms) {
+  if(!isfinite(seconds) || seconds < -1000.0f || seconds > 36000.0f) return 0;
+  *ms = seconds * 1000.0f + SC_SM_BIAS_MS;
+  return 1;
+}
+
+/* a reading counts for the lock only while it is where a stage's music starts (see sm_poll) */
+int sc_sm_usable(int locked, float seconds) { return locked || seconds <= SC_SM_START_MAX_S; }
+
+static int sm_poll(struct stepclock* c, int64_t now, int want, int64_t* song) {
+  if(!want && !c->locked) return SC_NONE;
+  uint32_t gs = 0;
+  float sec = 0, ms = 0;
+  c->sm = 1;
+  int ok = rd(sm_b->gamestate, &gs, 4) && gs && rd((uintptr_t)gs + sm_b->music_seconds, &sec, 4) && sc_sm_value(sec, &ms);
+  /* The position is also kept while the song select's sample music plays (VM 2026-12-18: 23 s at the stage load of
+   * PRO 2, the shim locked on it and the stage's real start was taken for the end of the sequence).  A stage's own
+   * music starts at its pre-roll (a few seconds before 0): before the lock only a reading in that range counts. */
+  if(ok && !sc_sm_usable(c->locked, sec)) ok = 0;
+  int r = sc_feed(c, now, ok, ms, song);
+  if(r == SC_SONG) *song -= (int64_t)SC_SM_BIAS_MS;
+  return r;
+}
+
 int sc_poll(struct stepclock* c, int64_t now, int want, int64_t* song) {
+  if(sm_detect()) return sm_poll(c, now, want, song);
   if(__atomic_load_n(&found_ready, __ATOMIC_ACQUIRE)) {
     __atomic_store_n(&found_ready, 0, __ATOMIC_RELAXED);
     float bv[SC_MAX_BASES] = {0};

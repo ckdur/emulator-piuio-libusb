@@ -291,7 +291,45 @@ static void stepclock_tests(void) {
     check("+42 ms jump followed", sc_feed(&C, 3210, 1, 16 + 42 + 194, &step) == SC_SONG && step == 252);
     check("clock back at 0: the stage ended", sc_feed(&C, 9000, 1, 0, &step) == SC_END && !C.locked);
     check("after the end: not armed", sc_feed(&C, 9100, 1, 30, &step) == SC_NONE);
-    // a stale clock that does not run is never locked
+    // StepMania-4 games: the music position in seconds, negative before the music: ms + bias, locks while it is still negative
+    {
+        struct stepclock S;
+        float m = 0;
+        int64_t st = 0;
+        memset(&S, 0, sizeof(S));
+        check("sm: -2.5 s is a value", sc_sm_value(-2.5f, &m) && m > 97000.0f && m < 97600.0f);
+        check("sm: NaN / absurd values are not", !sc_sm_value(1.0f / 0.0f, &m) && !sc_sm_value(1e9f, &m));
+        sc_arm(&S);
+        sc_sm_value(-2.5f, &m); sc_feed(&S, 1000, 1, m, &st);
+        sc_sm_value(-2.484f, &m);
+        check("sm: locks on the first running reading (still before the music)", sc_feed(&S, 1016, 1, m, &st) == SC_SONG && S.locked);
+        check("sm: the song time is the music position (bias taken off by sc_poll)", (int64_t)m + 0 - 100000 == -2484 || (int64_t)m - 100000 == -2483);
+        sc_sm_value(31.5f, &m);
+        check("sm: follows into the song", sc_feed(&S, 40000, 1, m, &st) == SC_SONG);
+        sc_sm_value(0.0f, &m);
+        check("sm: the next stage's reset (jump back) ends it", sc_feed(&S, 100000, 1, m, &st) == SC_END);
+    }
+    {   // a blip of the music position before the stage (Infinity, VM 2026-12-19: a few seconds of its own, then 0)
+        struct stepclock S;
+        float m = 0;
+        int64_t st = 0;
+        memset(&S, 0, sizeof(S));
+        S.sm = 1;
+        sc_arm(&S);
+        sc_sm_value(2.0f, &m); sc_feed(&S, 1000, 1, m, &st);
+        check("sm blip: locks on the blip", sc_feed(&S, 1016, 1, m, &st) == SC_SONG || (sc_sm_value(2.016f, &m), sc_feed(&S, 1032, 1, m, &st) == SC_SONG));
+        sc_sm_value(0.0f, &m);
+        check("sm blip: the jump back within 3 s is no end, the shim waits again", sc_feed(&S, 1500, 1, m, &st) == SC_NONE && !S.locked && S.armed && S.ends == 0);
+        sc_sm_value(0.016f, &m); sc_feed(&S, 2000, 1, m, &st);
+        sc_sm_value(0.032f, &m);
+        check("sm blip: locks again on the stage's clock", sc_feed(&S, 2016, 1, m, &st) == SC_SONG && S.locked);
+        sc_sm_value(31.5f, &m); sc_feed(&S, 40000, 1, m, &st);
+        sc_sm_value(0.0f, &m);
+        check("sm blip: a lock that lasted is a stage: the jump back ends it", sc_feed(&S, 100000, 1, m, &st) == SC_END && S.ends == 1);
+    }
+      // the song select's sample music keeps the position: not a stage's start (VM 2026-12-18, PRO 2: 23 s)
+  check("sm: lock only near the stage start", !sc_sm_usable(0, 23.0f) && sc_sm_usable(0, -2.5f) && sc_sm_usable(0, 0.4f) && sc_sm_usable(1, 90.0f));
+// a stale clock that does not run is never locked
     sc_disarm(&C); sc_arm(&C);
     check("go on a frozen clock: nothing", sc_feed(&C, 10000, 1, 900, &step) == SC_NONE &&
           sc_feed(&C, 10500, 1, 900, &step) == SC_NONE);
