@@ -53,7 +53,6 @@
 #define SC_MAX_BASES 4
 #define SC_SNAP 40          /* floats read at a struct for the offset search (+0 .. +0x9c) */
 #define SC_EXTRAP_MS 50     /* the clock moves once a frame: extrapolate at most this far */
-#define SC_TRANSIENT_MS 3000 /* a lock that ends within this long was a blip of the clock (not a stage): the shim waits again */
 #define SC_RUN_MS 150       /* the clock counts as running when it moved this recently */
 #define SC_CHECK_MS 250     /* the struct's values checked again this often */
 #define SC_RESCAN_MS 5000   /* a scan that found nothing is repeated after this */
@@ -83,8 +82,6 @@ struct stepclock {
   float last_s;             /* the clock at the last read */
   int64_t last_change_ms;   /* when it last changed (CLOCK_MONOTONIC ms) */
   float lock_max;           /* the highest clock since the lock */
-  int64_t lock_at;          /* when it locked (ms) */
-  int sm;                   /* fed by the StepMania music clock (sm_poll): a short lock is a blip, see sc_unlock */
   float bval[SC_MAX_BASES]; /* each struct's clock at the last read */
   int64_t bchg[SC_MAX_BASES];  /* when it last changed (0 = never seen) */
   /* counters for `sq ?` */

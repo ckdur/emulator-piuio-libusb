@@ -79,33 +79,28 @@ int sc_noclock(const struct stepclock* c) {
   return c->scans > 0 && c->locks == 0 && (!c->ever_found || c->nbase == 0);
 }
 
-/* the lock ends: a stage is over (SC_END, its sequence goes).  A lock that lasts less than SC_TRANSIENT_MS was not a stage
- * (Infinity: VM 2026-12-19, the music position shows a few readings of its own between the song select's sample and the
- * stage's start, then 0): the shim goes back to waiting for the stage's clock with the sequence kept */
-static int sc_unlock(struct stepclock* c, int64_t now) {
-  c->locked = 0;
-  if(c->sm && now - c->lock_at < SC_TRANSIENT_MS) { c->armed = 1; return SC_NONE; }
-  c->armed = 0; c->ends++;
+static int sc_unlock(struct stepclock* c) {
+  c->locked = 0; c->armed = 0; c->ends++;
   return SC_END;
 }
 
 int sc_feed(struct stepclock* c, int64_t now, int valid, float s, int64_t* step) {
   if(!valid || !isfinite(s)) {
     c->have_last = 0;
-    if(c->locked) return sc_unlock(c, now);   /* the struct went away */
+    if(c->locked) return sc_unlock(c);   /* the struct went away */
     return SC_NONE;
   }
   if(!c->have_last) { c->have_last = 1; c->last_s = s; c->last_change_ms = now - SC_RUN_MS; }
   else if(s != c->last_s) { c->last_s = s; c->last_change_ms = now; c->frames++; }
   if(s <= 0.5f) {                   /* between stages */
-    if(c->locked) return sc_unlock(c, now);
+    if(c->locked) return sc_unlock(c);
     return SC_NONE;
   }
   if(c->locked && s < c->lock_max - 1000.0f)    /* jumped back: another stage */
-    return sc_unlock(c, now);
+    return sc_unlock(c);
   if(!c->locked) {                  /* go came: the first running clock is this song's, whatever its value */
     if(!c->armed || now - c->last_change_ms >= SC_RUN_MS) return SC_NONE;
-    c->locked = 1; c->armed = 0; c->lock_max = s; c->locks++; c->lock_at = now;
+    c->locked = 1; c->armed = 0; c->lock_max = s; c->locks++;
   }
   if(s > c->lock_max) c->lock_max = s;
   int64_t ext = now - c->last_change_ms;
@@ -250,7 +245,6 @@ static int sm_poll(struct stepclock* c, int64_t now, int want, int64_t* song) {
   if(!want && !c->locked) return SC_NONE;
   uint32_t gs = 0;
   float sec = 0, ms = 0;
-  c->sm = 1;
   int ok = rd(sm_b->gamestate, &gs, 4) && gs && rd((uintptr_t)gs + sm_b->music_seconds, &sec, 4) && sc_sm_value(sec, &ms);
   /* The position is also kept while the song select's sample music plays (VM 2026-12-18: 23 s at the stage load of
    * PRO 2, the shim locked on it and the stage's real start was taken for the end of the sequence).  A stage's own
