@@ -951,6 +951,17 @@ int auto_val = 0;
 
 int auto_patched = 0;
 static int auto_was_on = 0;  // update_autoplay: the shim forced the flag last poll
+
+// One write of the autoplay variable of versions 0 .. 3.  In version 3 (Zero,
+// Exceed, Exceed 2) the demo flag is ONE byte at an odd offset of the play
+// engine and the three bytes after it are other variables: a 4-byte write
+// clears them too (Zero: the Mission Station flag at +0xdd80, so no mission
+// result and no mileage).
+static void auto_store(unsigned int* p, unsigned int v) {
+    if(auto_version == 3) *(volatile unsigned char*)p = (unsigned char)v;
+    else *p = v;
+}
+
 // Infinity 1.10.0 (version 6): see the table entry
 #define INF_GAMESTATE 0x086f59b0u
 #define INF_PLAYERSTATE 0x36cu
@@ -1286,19 +1297,19 @@ void update_autoplay (void) {
     // game's own demo play uses the same variables.
     if(auto_1 == -1 && auto_2 == -1 && auto_was_on) {
         unsigned int off = auto_version == 0 ? 0xFFFFFFFF : 0;
-        (*player1_auto) = off;
-        (*player2_auto) = off;
+        auto_store(player1_auto, off);
+        auto_store(player2_auto, off);
     }
     auto_was_on = (auto_1 != -1 || auto_2 != -1);
 
     if(auto_1 != -1)
-        (*player1_auto) = auto_version == 0 ? auto_1: auto_val;
+        auto_store(player1_auto, auto_version == 0 ? auto_1: auto_val);
     else {
         /*(*player1_auto) = auto_version == 0 ? 0xFFFFFFFF : 0*/;
     }
 
     if(auto_2 != -1)
-        (*player2_auto) = auto_version == 0 ? auto_2: auto_val;
+        auto_store(player2_auto, auto_version == 0 ? auto_2: auto_val);
     else {
         /*(*player2_auto) = auto_version == 0 ? 0xFFFFFFFF : 0*/;
     }
